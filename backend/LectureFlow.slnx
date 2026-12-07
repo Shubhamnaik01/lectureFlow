@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="LectureFlow.Api/LectureFlow.Api.csproj" />
+  <Project Path="LectureFlow.Tests/LectureFlow.Tests.csproj" />
+</Solution>
