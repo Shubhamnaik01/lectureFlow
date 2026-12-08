@@ -46,6 +46,9 @@ builder.Services.AddRateLimiter(options =>
 });
 builder.Services.AddProblemDetails();
 builder.Services.AddScoped<AuthService>();
+builder.Services.AddScoped<TimetableService>();
+builder.Services.AddScoped<ResourceService>();
+builder.Services.AddScoped<LectureService>();
 builder.Services.AddScoped<AdminProvisioning>();
 
 var app = builder.Build();
@@ -86,6 +89,20 @@ app.UseRouting();
 app.UseRateLimiter();
 app.UseAuthentication();
 app.UseAuthorization();
+app.Use(async (context, next) =>
+{
+    if (context.User.Identity?.IsAuthenticated == true && !context.Request.Path.StartsWithSegments("/api/auth"))
+    {
+        var manager = context.RequestServices.GetRequiredService<Microsoft.AspNetCore.Identity.UserManager<LectureFlow.Api.Models.ApplicationUser>>();
+        var user = await manager.GetUserAsync(context.User);
+        if (user?.MustChangePassword == true)
+        {
+            context.Response.StatusCode = 403;
+            return;
+        }
+    }
+    await next();
+});
 app.MapControllers();
 app.MapFallback("/api/{**path}", () => Results.NotFound());
 if (servesFrontend)

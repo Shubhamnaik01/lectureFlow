@@ -26,5 +26,5 @@ public class AuthService(UserManager<ApplicationUser> users, SignInManager<Appli
     public Task LogoutAsync() => signIn.SignOutAsync();
 
     private async Task<CurrentUserResponse> DescribeAsync(ApplicationUser user) =>
-        new(user.Id, user.Name, user.Email!, await users.GetRolesAsync(user));
+        new(user.Id, user.Name, user.Email!, await users.GetRolesAsync(user), user.MustChangePassword);
 }

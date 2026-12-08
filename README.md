@@ -1,6 +1,6 @@
 # LectureFlow
 
-LectureFlow is a single-institute lecture scheduling portfolio project. Round 1 provides the PostgreSQL schema, Identity cookie authentication and a React portal with Admin, Professor and Student workspaces. Academic management and scheduling are planned for later rounds.
+LectureFlow is a single-institute lecture scheduling portfolio project. Round 1 provides the PostgreSQL schema, Identity cookie authentication and a React portal with Admin, Professor and Student workspaces. Round 2 adds academic management and recurring weekly scheduling APIs.
 
 ## Prerequisites
 
@@ -97,17 +97,6 @@ npm.cmd run build
 npm.cmd audit
 ```
 
-## Current verification status
-
-- The existing migration was applied to the configured lectureflow database. Read-only SQL verified seven Identity tables, five academic tables, migration history, foreign keys, check constraints and the Admin, Professor and Student roles.
-- The stored connection originally used ConnectionStrings:DefaultConnection. Its verified value was also saved under the required ConnectionStrings:LectureFlow key.
-- Backend build passed with zero warnings and errors. Frontend production build passed directly from the renamed project directory.
-- All 22 automated tests passed. NuGet and npm audits reported no known vulnerabilities.
-- Both development servers started. Through Vite, anonymous current-user and Admin workspace requests returned 401, CSRF acquisition returned 200, login without CSRF returned 400, and an unknown account with valid CSRF returned 401.
-- Administrator credentials are not configured and the database contains zero administrators. Persistent administrator login and logout remain pending local provisioning.
-- The frontend HTML and React entry returned successfully. A fresh visual browser check was blocked by the browser tool connection failing. Login rendering was checked during initial implementation.
-
-
 ## Same-origin deployment
 
 Build the frontend, then copy its dist contents into the API's wwwroot **before publishing**. From the repository root after the frontend build:
@@ -135,3 +124,38 @@ Deploy the publish directory with Production as the environment and configure Ke
 State-changing browser requests send `X-CSRF-TOKEN` with the matching cookie. Authentication failures return 401, insufficient roles return 403, validation and CSRF failures return 400, and login throttling returns 429. There is no public registration endpoint.
 
 [Architecture and interview concepts](docs/ARCHITECTURE.md) · [Security controls and limitations](docs/SECURITY.md) · [Instructions for future implementation rounds](AGENTS.md)
+## Round 2 API and workflows
+
+Round 2 adds administrator resource management, professor-owned subjects, weekly lecture scheduling and personal timetables. The API retains Identity cookies and the existing anti-forgery header. Before every POST, PUT, PATCH or DELETE, call `GET /api/auth/csrf` and send its `requestToken` as `X-CSRF-TOKEN` with the same browser cookies.
+
+New professor and student accounts receive an initial password from an administrator and a server-assigned role. Their first login returns `mustChangePassword: true`. Until they change it, normal application endpoints return 403. The frontend opens the password-change form. `POST /api/auth/change-password` accepts `{"currentPassword":"...","newPassword":"..."}`, applies the Identity password policy, invalidates the session and requires a new login. Administrators created during Round 1 keep normal access.
+
+| Role | Method and route | Request or behavior |
+| --- | --- | --- |
+| Admin | GET/POST `/api/admin/batches` | List or create `{"name":"FY BSc IT – A","description":"Optional"}`. |
+| Admin | GET/PUT `/api/admin/batches/{id}` | Read or update batch details with the same name and description fields. |
+| Admin | PATCH `/api/admin/batches/{id}/status` | Send `{"isActive":false}`. Active students or scheduled lectures cause 409. |
+| Admin | GET `/api/admin/batches/{id}/students` | List student account summaries. |
+| Admin | GET/POST `/api/admin/professors` | List or create with `name`, `email`, `password`. Response contains ID, name, email and active status. |
+| Admin | GET/PUT `/api/admin/professors/{id}` | Read or update `name` and `email`. |
+| Admin | PATCH `/api/admin/professors/{id}/status` | Activate or deactivate. Scheduled lectures prevent deactivation. |
+| Admin | GET `/api/admin/professors/{id}/subjects` | List subjects for scheduling. |
+| Admin | GET/POST `/api/admin/students` | List or create with `name`, `email`, `password`, `batchId`. |
+| Admin | GET/PUT `/api/admin/students/{id}` | Read or update `name` and `email`. |
+| Admin | PATCH `/api/admin/students/{id}/status` | Activate or deactivate. Activation requires an active assigned batch. |
+| Admin | PATCH `/api/admin/students/{id}/batch` | Transfer with `{"batchId":2}` to an active batch. |
+| Professor | GET/POST `/api/professor/subjects` | List own subjects or create `{"name":"Physics"}`. |
+| Professor | PUT/DELETE `/api/professor/subjects/{id}` | Rename or remove an unreferenced own subject. Any lecture reference prevents deletion. |
+| Admin | GET/POST `/api/admin/lectures` | List scheduled lectures or create with `professorId`, `subjectId`, `batchId`, `dayOfWeek`, `startTime`, `endTime`. |
+| Admin | GET/PUT `/api/admin/lectures/{id}` | Read or update the same scheduling fields. Cancelled lectures cannot be edited. |
+| Admin | PATCH `/api/admin/lectures/{id}/cancel` | Mark a lecture cancelled. |
+| Admin | GET `/api/admin/lectures?cancelled=true` | Read cancelled lectures. |
+| Admin | GET `/api/admin/timetable` | Active lectures, optionally filtered by `professorId`, `batchId`, `subjectId` and `dayOfWeek`. |
+| Professor | GET `/api/professor/timetable` | Active lectures assigned to the signed-in professor. |
+| Student | GET `/api/student/timetable` | Active lectures for the signed-in student's current batch. |
+
+Weekdays use Sunday = 0 through Saturday = 6. Times use 24-hour institute-local values such as `09:00:00`. A successful lecture creation returns 201 and a DTO with `status: "Scheduled"`. A conflict returns 409 with `{"conflicts":[{"type":"ProfessorConflict","existingLectureId":12,"resourceName":"Dr Smith","dayOfWeek":1,"startTime":"09:00:00","endTime":"10:00:00","explanation":"Professor already has a lecture at this time."}]}`. A request can return both professor and batch conflicts.
+
+The application checks overlap when `requestedStart < existingEnd && requestedEnd > existingStart`. The Round2Core migration adds PostgreSQL exclusion constraints for scheduled lectures by professor and weekday and by batch and weekday. Half-open ranges allow back-to-back lectures. Resource row locks coordinate scheduling with account and batch deactivation. Existing overlapping scheduled lectures or duplicate normalized batch names must be resolved before this migration can apply.
+
+The Round2Core migration was applied to the configured local lectureflow database after read-only checks found no duplicate batch names or overlapping active lectures. The existing administrator account remained present. For another environment, run `dotnet tool run dotnet-ef database update --project LectureFlow.Api` from `backend` after reviewing the migration and confirming the configured database. The API does not migrate on startup. Use `dotnet test LectureFlow.slnx` for isolated PostgreSQL integration tests and `npm.cmd run build` from `frontend` for the web bundle.

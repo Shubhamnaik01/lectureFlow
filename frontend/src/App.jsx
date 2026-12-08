@@ -3,11 +3,13 @@ import { Link, Navigate, NavLink, Route, Routes, useParams } from 'react-router-
 import { BookOpen, Building2, GraduationCap, LayoutGrid, LogOut, ShieldCheck } from 'lucide-react'
 import { useAuth } from './AuthContext'
 import { api } from './api'
+import ChangePassword from './ChangePassword'
 import Login from './Login'
 
 const roles = ['Admin', 'Professor', 'Student']
 const roleIcons = { Admin: ShieldCheck, Professor: BookOpen, Student: GraduationCap }
 const home = user => {
+  if (user.mustChangePassword) return '/change-password'
   const role = roles.find(role => user.roles.includes(role))
   return role ? '/workspace/' + role.toLowerCase() : '/unauthorized'
 }
@@ -51,6 +53,7 @@ function ProtectedWorkspace() {
   const { slug } = useParams()
   const { user } = useAuth()
   if (!user) return <Navigate replace to="/login" />
+  if (user.mustChangePassword) return <Navigate replace to="/change-password" />
   const role = roles.find(item => item.toLowerCase() === slug)
   if (!role || !user.roles.includes(role)) return <Navigate replace to="/unauthorized" />
   return <Workspace key={role} role={role} />
@@ -78,6 +81,7 @@ export default function App() {
       state === 'error' ? <Notice title="Unable to connect"><p>Check your connection to the institute portal.</p><button onClick={refresh}>Try again</button></Notice> :
       <Routes>
         <Route path="/login" element={user ? <Navigate replace to={home(user)} /> : <Login />} />
+        <Route path="/change-password" element={!user ? <Navigate replace to="/login" /> : <ChangePassword />} />
         <Route path="/workspace/:slug" element={<ProtectedWorkspace />} />
         <Route path="/unauthorized" element={!user ? <Navigate replace to="/login" /> :
           <Notice title="Access restricted"><p>Your account does not have access to this workspace.</p>{home(user) !== '/unauthorized' && <Link to={home(user)}>Return to my workspace</Link>}</Notice>} />

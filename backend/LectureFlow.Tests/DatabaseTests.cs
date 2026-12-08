@@ -56,7 +56,7 @@ public class DatabaseTests(PostgresFixture fixture) : IDisposable
     public async Task Lecture_integrity_is_enforced_by_postgres(string scenario)
     {
         var professor = await ProfessorAsync();
-        var batch = new Batch { Name = "Batch A" };
+        var batch = new Batch { Name = $"Batch A {Guid.NewGuid():N}" };
         var subject = new Subject { ProfessorId = professor.Id, Name = "Physics" };
         db.AddRange(batch, subject);
         await db.SaveChangesAsync();
@@ -102,7 +102,7 @@ public class DatabaseTests(PostgresFixture fixture) : IDisposable
     [Fact]
     public async Task Cannot_delete_a_batch_with_students()
     {
-        var batch = new Batch { Name = "Cohort" };
+        var batch = new Batch { Name = $"Cohort {Guid.NewGuid():N}" };
         var email = $"{Guid.NewGuid():N}@example.test";
         var user = new ApplicationUser { Name = "Student", Email = email, NormalizedEmail = email.ToUpperInvariant() };
         db.AddRange(batch, user);

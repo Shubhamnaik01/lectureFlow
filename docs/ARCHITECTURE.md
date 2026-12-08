@@ -27,11 +27,11 @@ React sends JSON over same-origin HTTP to ASP.NET Core controllers. Controllers 
 | Subject | Integer key and required professor FK. PostgreSQL computes a stored lowercased, space-trimmed name. A unique index scopes that value to its professor. |
 | Lecture | Integer key, batch FK and a composite FK from (ProfessorId, SubjectId) to (ProfessorId, Id) on Subject. A lecture always identifies the professor who owns its subject. |
 
-Academic foreign keys restrict deletes. A future administrator can deactivate an account or retire a batch while keeping its references. The database separately enforces unique profile links. Future account provisioning must create a user's intended role, profile and batch assignment in one transaction.
+Academic foreign keys restrict deletes. An administrator can deactivate an account or retire a batch after resolving its active dependencies. The database separately enforces unique profile links. Account provisioning creates the user, role, profile and batch assignment in one transaction.
 
 A weekly lecture stores .NET DayOfWeek (Sunday = 0), two TimeOnly values mapped to PostgreSQL time without time zone, and a constrained status (Scheduled = 0, Cancelled = 1). PostgreSQL requires a valid weekday and start strictly before end. Times are institute-local and cannot span midnight. To read a student's timetable, resolve the signed-in student's BatchId and filter that batch's lectures.
 
-Both professor/day/start and batch/day/start have indexes. They support timetable lookups. Concurrent overlap rejection is Round 2 work. A planned PostgreSQL migration can add separate exclusion constraints for active professor and batch bookings with half-open time ranges. Adjacent bookings would then share an endpoint safely. An application pre-check alone cannot guarantee this under concurrent requests.
+Both professor/day/start and batch/day/start have indexes. They support timetable lookups. The Round2Core migration adds separate PostgreSQL exclusion constraints for active professor and batch bookings with half-open time ranges. Adjacent bookings share an endpoint safely. The application pre-check supplies readable conflict details.
 
 ## Authentication and authorization
 
@@ -51,3 +51,15 @@ The Vite proxy forwards /api locally. In deployment the API can serve built stat
 - Dependency injection constructs services and supplies them to controllers. AddScoped shares one instance per request, which suits a DbContext and its change tracker.
 - DbSet and LINQ express typed queries. SaveChangesAsync writes a unit of changes. A migration translates a change in the model into versioned database operations.
 - WebApplicationFactory hosts the real application's HTTP pipeline for tests. The test client manages real cookies and retrieves real anti-forgery tokens.
+
+## Round 2 resource and scheduling flow
+
+An administrator creates a professor or student through the resource controller. The resource service validates the batch when needed, starts a database transaction, asks Identity to create the user and assign its server-selected role, creates the profile and commits. A failed Identity operation or database write rolls back the transaction. New accounts carry `MustChangePassword`. The HTTP pipeline blocks their academic endpoints until Identity changes the initial password. Password changes update the security stamp and sign out the current browser.
+
+Professor subject endpoints resolve the profile from the signed-in user's Identity ID. Every update or delete filters by both subject ID and that professor ID. Administrators have a read-only professor-subject route. Renaming a subject changes the name returned by lecture and timetable joins. A subject referenced by any lecture, including a cancelled one, stays in the database.
+
+For scheduling, the administrator sends professor, subject, batch, weekday and local start/end time. The service locks the professor and batch rows, checks active status and subject ownership, then queries scheduled lectures with `requestedStart < existingEnd && requestedEnd > existingStart`. An edit excludes its own ID. It returns both professor and batch conflicts when applicable. Cancellation changes the status and keeps the lecture row for history.
+
+The database migration adds separate GiST exclusion constraints for professor and batch bookings on each weekday. Each represents `[start, end)` as a numeric range of seconds. Adjacent lectures can touch. Only status 0 (Scheduled) participates. PostgreSQL protects simultaneous inserts and edits even when separate API requests pass the earlier read check. The service translates exclusion violations into 409.
+
+Student timetables resolve the current batch through the signed-in student profile on each request. A transfer updates that profile's BatchId, so the next timetable request reflects the new batch. The timetable service joins the one shared Lecture row to its subject, professor and batch and projects a public DTO with `AsNoTracking`.

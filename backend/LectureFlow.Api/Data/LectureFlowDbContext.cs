@@ -37,6 +37,8 @@ public class LectureFlowDbContext(DbContextOptions<LectureFlowDbContext> options
 
         var batch = model.Entity<Batch>();
         batch.Property(b => b.Name).HasMaxLength(100);
+        batch.Property<string>("NormalizedName").HasComputedColumnSql("""lower(btrim("Name"))""", stored: true);
+        batch.HasIndex("NormalizedName").IsUnique();
         batch.Property(b => b.Description).HasMaxLength(500);
         batch.ToTable(t => t.HasCheckConstraint("CK_Batch_Name", """btrim("Name") <> ''"""));
 

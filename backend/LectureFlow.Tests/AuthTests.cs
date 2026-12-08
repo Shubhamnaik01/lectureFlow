@@ -54,7 +54,7 @@ public class AuthTests(PostgresFixture database) : IDisposable
         Assert.Contains("secure", cookie.ToLowerInvariant());
         Assert.Contains("samesite=lax", cookie.ToLowerInvariant());
         var me = await client.GetFromJsonAsync<JsonElement>("/api/auth/me");
-        Assert.Equal(new[] { "email", "id", "name", "roles" }, me.EnumerateObject().Select(p => p.Name).Order());
+        Assert.Equal(new[] { "email", "id", "mustChangePassword", "name", "roles" }, me.EnumerateObject().Select(p => p.Name).Order());
         Assert.Equal(account.Email, me.GetProperty("email").GetString());
         Assert.Equal(role, me.GetProperty("roles")[0].GetString());
         Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/workspaces/" + role.ToLowerInvariant())).StatusCode);

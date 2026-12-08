@@ -6,6 +6,7 @@ public class ApplicationUser : IdentityUser<Guid>
 {
     public required string Name { get; set; }
     public bool IsActive { get; set; } = true;
+    public bool MustChangePassword { get; set; }
 }
 
 public static class Roles

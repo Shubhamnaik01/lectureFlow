@@ -1,4 +1,7 @@
 using LectureFlow.Api.DTOs;
+using LectureFlow.Api.Data;
+using LectureFlow.Api.Models;
+using Microsoft.AspNetCore.Identity;
 using LectureFlow.Api.Services;
 using Microsoft.AspNetCore.Antiforgery;
 using Microsoft.AspNetCore.Authorization;
@@ -29,6 +32,25 @@ public class AuthController(AuthService auth) : ControllerBase
         return user is null ? Unauthorized() : Ok(user);
     }
 
+    [HttpPost("change-password")]
+    public async Task<IActionResult> ChangePassword(ChangePasswordInput input,
+        [FromServices] UserManager<ApplicationUser> users, [FromServices] SignInManager<ApplicationUser> signIn,
+        [FromServices] LectureFlowDbContext db)
+    {
+        if (input.CurrentPassword == input.NewPassword)
+            return BadRequest("Choose a different new password.");
+        var user = await users.GetUserAsync(User);
+        if (user is null) return Unauthorized();
+        await using var transaction = await db.Database.BeginTransactionAsync();
+        var result = await users.ChangePasswordAsync(user, input.CurrentPassword, input.NewPassword);
+        if (!result.Succeeded) return BadRequest("Password change failed. Check current and new passwords.");
+        user.MustChangePassword = false;
+        if (!(await users.UpdateAsync(user)).Succeeded)
+            return Conflict("Password change could not be completed. Try again.");
+        await transaction.CommitAsync();
+        await signIn.SignOutAsync();
+        return NoContent();
+    }
     [HttpPost("logout")]
     public async Task<IActionResult> Logout()
     {
