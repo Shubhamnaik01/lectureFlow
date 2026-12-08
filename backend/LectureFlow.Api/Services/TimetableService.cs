@@ -37,4 +37,10 @@ public class TimetableService(LectureFlowDbContext db)
 
     public Task<int?> StudentBatchAsync(Guid userId) =>
         db.Students.Where(s => s.UserId == userId).Select(s => (int?)s.BatchId).SingleOrDefaultAsync();
+
+    public Task<StudentProfileResponse?> StudentProfileAsync(Guid userId) =>
+        (from student in db.Students.AsNoTracking()
+         join batch in db.Batches.AsNoTracking() on student.BatchId equals batch.Id
+         where student.UserId == userId
+         select new StudentProfileResponse(batch.Id, batch.Name, batch.IsActive)).SingleOrDefaultAsync();
 }

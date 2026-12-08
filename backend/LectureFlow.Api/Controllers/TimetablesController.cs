@@ -34,4 +34,11 @@ public class TimetablesController(TimetableService timetables) : ControllerBase
         if (batchId is null) return NotFound();
         return await timetables.ReadAsync(batchId: batchId);
     }
+
+    [HttpGet("api/student/profile"), Authorize(Roles = Roles.Student)]
+    public async Task<ActionResult<StudentProfileResponse>> StudentProfile()
+    {
+        var profile = await timetables.StudentProfileAsync(Guid.Parse(User.FindFirstValue(ClaimTypes.NameIdentifier)!));
+        return profile is null ? NotFound() : profile;
+    }
 }

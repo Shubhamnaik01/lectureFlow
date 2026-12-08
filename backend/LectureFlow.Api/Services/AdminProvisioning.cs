@@ -1,6 +1,6 @@
-using System.ComponentModel.DataAnnotations;
 using System.Data;
 using LectureFlow.Api.Data;
+using LectureFlow.Api.DTOs;
 using LectureFlow.Api.Models;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
@@ -13,7 +13,7 @@ public class AdminProvisioning(LectureFlowDbContext db, UserManager<ApplicationU
     {
         var email = config["BootstrapAdmin:Email"]?.Trim();
         var password = config["BootstrapAdmin:Password"];
-        if (string.IsNullOrEmpty(email) || email.Length > 256 || !new EmailAddressAttribute().IsValid(email)
+        if (email is null || !DottedEmailAddressAttribute.IsValidEmail(email)
             || string.IsNullOrEmpty(password) || password.Length > 256)
             throw new InvalidOperationException("Supply a valid BootstrapAdmin email and password.");
 
