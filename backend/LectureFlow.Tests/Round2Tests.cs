@@ -7,6 +7,8 @@ using LectureFlow.Api.Models;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.EntityFrameworkCore;
+using Npgsql;
 using Xunit;
 
 namespace LectureFlow.Tests;
@@ -238,6 +240,167 @@ public class Round2Tests(PostgresFixture database) : IDisposable
         db.Batches.Add(batch);
         await db.SaveChangesAsync();
         return batch.Id;
+    }
+
+    private async Task<int> CreateStudentDirect(int batchId, bool active)
+    {
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LectureFlowDbContext>();
+        var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+        var email = $"{Guid.NewGuid():N}@example.test";
+        var user = new ApplicationUser { Name = "Concurrency student", Email = email, UserName = email, IsActive = active };
+        Assert.True((await users.CreateAsync(user, Password)).Succeeded);
+        Assert.True((await users.AddToRoleAsync(user, Roles.Student)).Succeeded);
+        var student = new Student { UserId = user.Id, BatchId = batchId };
+        db.Students.Add(student);
+        await db.SaveChangesAsync();
+        return student.Id;
+    }
+
+    private async Task WaitForLockCount(int expected)
+    {
+        await using var connection = new NpgsqlConnection(database.ConnectionString);
+        await connection.OpenAsync();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        while (!timeout.IsCancellationRequested)
+        {
+            await using var command = new NpgsqlCommand("""
+                SELECT count(*) FROM pg_stat_activity
+                WHERE datname = current_database() AND wait_event_type = 'Lock'
+                  AND pid <> pg_backend_pid()
+                """, connection);
+            if ((long)(await command.ExecuteScalarAsync(timeout.Token))! >= expected) return;
+            await Task.Delay(50, timeout.Token);
+        }
+        throw new TimeoutException($"Expected {expected} blocked database requests.");
+    }
+
+    private async Task<(bool StudentActive, bool BatchActive, int BatchId)> StudentState(int id)
+    {
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LectureFlowDbContext>();
+        var state = await (from student in db.Students.AsNoTracking()
+                           join user in db.Users.AsNoTracking() on student.UserId equals user.Id
+                           join batch in db.Batches.AsNoTracking() on student.BatchId equals batch.Id
+                           where student.Id == id
+                           select new { StudentActive = user.IsActive, BatchActive = batch.IsActive, student.BatchId })
+            .SingleAsync();
+        return (state.StudentActive, state.BatchActive, state.BatchId);
+    }
+
+    [Fact]
+    public async Task Concurrent_student_activation_transfer_and_batch_deactivation_preserve_active_batch()
+    {
+        using var activationAdmin = await Login(Roles.Admin);
+        using var transferAdmin = await Login(Roles.Admin);
+        using var batchAdmin = await Login(Roles.Admin);
+        var originalBatch = await CreateBatchDirect();
+        var destinationBatch = await CreateBatchDirect();
+        var student = await CreateStudentDirect(originalBatch, active: false);
+
+        await using var connection = new NpgsqlConnection(database.ConnectionString);
+        await connection.OpenAsync();
+        await using var transaction = await connection.BeginTransactionAsync();
+        await using (var command = new NpgsqlCommand("SELECT 1 FROM \"Batches\" WHERE \"Id\" = @id FOR UPDATE", connection, transaction))
+        {
+            command.Parameters.AddWithValue("id", originalBatch);
+            await command.ExecuteNonQueryAsync();
+        }
+        Task<HttpResponseMessage>? activation = null;
+        Task<HttpResponseMessage>? transfer = null;
+        Task<HttpResponseMessage>? deactivate = null;
+        var released = false;
+        try
+        {
+            activation = Write(activationAdmin, HttpMethod.Patch, $"/api/admin/students/{student}/status",
+                new { isActive = true });
+            await WaitForLockCount(1);
+            transfer = Write(transferAdmin, HttpMethod.Patch, $"/api/admin/students/{student}/batch",
+                new { batchId = destinationBatch });
+            await Task.WhenAny(transfer, Task.Delay(400));
+            deactivate = Write(batchAdmin, HttpMethod.Patch, $"/api/admin/batches/{destinationBatch}/status",
+                new { isActive = false });
+            Assert.Equal(HttpStatusCode.NoContent, (await deactivate).StatusCode);
+            await transaction.CommitAsync();
+            released = true;
+            Assert.Equal(HttpStatusCode.NoContent, (await activation).StatusCode);
+            Assert.Equal(HttpStatusCode.BadRequest, (await transfer).StatusCode);
+        }
+        finally
+        {
+            if (!released) await transaction.RollbackAsync();
+        }
+        var state = await StudentState(student);
+        Assert.True(state.StudentActive);
+        Assert.True(state.BatchActive);
+        Assert.Equal(originalBatch, state.BatchId);
+    }
+
+    [Fact]
+    public async Task Concurrent_student_deactivation_transfer_and_batch_deactivation_preserve_invariant()
+    {
+        using var statusAdmin = await Login(Roles.Admin);
+        using var transferAdmin = await Login(Roles.Admin);
+        using var batchAdmin = await Login(Roles.Admin);
+        var originalBatch = await CreateBatchDirect();
+        var destinationBatch = await CreateBatchDirect();
+        var student = await CreateStudentDirect(originalBatch, active: true);
+        var results = await Task.WhenAll(
+            Write(statusAdmin, HttpMethod.Patch, $"/api/admin/students/{student}/status", new { isActive = false }),
+            Write(transferAdmin, HttpMethod.Patch, $"/api/admin/students/{student}/batch", new { batchId = destinationBatch }),
+            Write(batchAdmin, HttpMethod.Patch, $"/api/admin/batches/{originalBatch}/status", new { isActive = false }));
+        Assert.Equal(HttpStatusCode.NoContent, results[0].StatusCode);
+        Assert.Equal(HttpStatusCode.OK, results[1].StatusCode);
+        Assert.Contains(results[2].StatusCode, new[] { HttpStatusCode.NoContent, HttpStatusCode.Conflict });
+        var state = await StudentState(student);
+        Assert.False(state.StudentActive && !state.BatchActive);
+    }
+
+    [Fact]
+    public async Task Cancellation_wins_over_a_waiting_reschedule_of_the_same_lecture()
+    {
+        using var cancelAdmin = await Login(Roles.Admin);
+        using var editAdmin = await Login(Roles.Admin);
+        var professor = await CreateProfessorDirect();
+        var subject = await CreateSubjectDirect(professor);
+        var batch = await CreateBatchDirect();
+        var created = await Write(cancelAdmin, HttpMethod.Post, "/api/admin/lectures",
+            new { professorId = professor, subjectId = subject, batchId = batch,
+                dayOfWeek = 2, startTime = "09:00:00", endTime = "10:00:00" });
+        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+        var id = Id(await Json(created));
+
+        await using var connection = new NpgsqlConnection(database.ConnectionString);
+        await connection.OpenAsync();
+        await using var transaction = await connection.BeginTransactionAsync();
+        await using (var command = new NpgsqlCommand("SELECT 1 FROM \"Lectures\" WHERE \"Id\" = @id FOR UPDATE", connection, transaction))
+        {
+            command.Parameters.AddWithValue("id", id);
+            await command.ExecuteNonQueryAsync();
+        }
+        var released = false;
+        try
+        {
+            var cancellation = Write(cancelAdmin, HttpMethod.Patch, $"/api/admin/lectures/{id}/cancel");
+            await WaitForLockCount(1);
+            var reschedule = Write(editAdmin, HttpMethod.Put, $"/api/admin/lectures/{id}",
+                new { professorId = professor, subjectId = subject, batchId = batch,
+                    dayOfWeek = 2, startTime = "11:00:00", endTime = "12:00:00" });
+            await WaitForLockCount(2);
+            await transaction.CommitAsync();
+            released = true;
+            Assert.Equal(HttpStatusCode.NoContent, (await cancellation).StatusCode);
+            var edit = await reschedule;
+            Assert.Equal(HttpStatusCode.Conflict, edit.StatusCode);
+            Assert.Contains("Cancelled lectures cannot be edited", await edit.Content.ReadAsStringAsync());
+        }
+        finally
+        {
+            if (!released) await transaction.RollbackAsync();
+        }
+        var lecture = await cancelAdmin.GetFromJsonAsync<JsonElement>($"/api/admin/lectures/{id}");
+        Assert.Equal("Cancelled", lecture.GetProperty("status").GetString());
+        Assert.Equal("09:00:00", lecture.GetProperty("startTime").GetString());
     }
 
     [Fact]

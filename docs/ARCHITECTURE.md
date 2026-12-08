@@ -44,7 +44,7 @@ Both professor/day/start and batch/day/start have indexes. They support timetabl
 5. GET /api/auth/me takes its identity exclusively from HttpContext.User. Personal subject, timetable and student profile endpoints also derive ownership from this identity.
 6. For logout, React obtains a fresh token for the current identity. POST /api/auth/logout expires the cookie and React clears its state.
 
-The Vite proxy forwards /api locally. In deployment the API can serve built static files from wwwroot and send index.html for client-side navigation. API paths have a separate fallback. Same-origin requests work with cookies and require no cross-origin allowlist.
+The Vite proxy forwards `/api` locally. In deployment the frontend build is copied to API `wwwroot` before `dotnet publish`. Static assets are served directly; an unknown non-API route receives `index.html` for React Router. Unknown `/api` routes receive API 404 instead of HTML. Same-origin requests work with cookies and require no cross-origin allowlist. API responses are marked `no-store`; the hosting layer should review the static asset and `index.html` cache policy.
 
 ## From Express to ASP.NET Core
 
@@ -54,7 +54,7 @@ The Vite proxy forwards /api locally. In deployment the API can serve built stat
 - DbSet and LINQ express typed queries. SaveChangesAsync writes a unit of changes. A migration translates a change in the model into versioned database operations.
 - WebApplicationFactory hosts the real application's HTTP pipeline for tests. The test client manages real cookies and retrieves real anti-forgery tokens.
 
-## Round 2 resource and scheduling flow
+## Resource and scheduling flow
 
 An administrator creates a professor or student through the resource controller. The resource service validates the batch when needed, starts a database transaction, asks Identity to create the user and assign its server-selected role, creates the profile and commits. A failed Identity operation or database write rolls back the transaction. New accounts carry `MustChangePassword`. The HTTP pipeline blocks their academic endpoints until Identity changes the initial password. Password changes update the security stamp and sign out the current browser.
 
@@ -62,16 +62,24 @@ Account creation and editing DTOs apply `DottedEmailAddressAttribute`, which che
 
 Professor subject endpoints resolve the profile from the signed-in user's Identity ID. Every update or delete filters by both subject ID and that professor ID. Administrators have a read-only professor-subject route. Renaming a subject changes the name returned by lecture and timetable joins. A subject referenced by any lecture, including a cancelled one, stays in the database.
 
-For scheduling, the administrator sends professor, subject, batch, weekday and local start/end time. The service locks the professor and batch rows, checks active status and subject ownership, then queries scheduled lectures with `requestedStart < existingEnd && requestedEnd > existingStart`. An edit excludes its own ID. It returns both professor and batch conflicts when applicable. Cancellation changes the status and keeps the lecture row for history.
+For scheduling, the administrator sends professor, subject, batch, weekday and local start/end time. The service locks the professor and batch rows, checks active status and subject ownership, then queries scheduled lectures with `requestedStart < existingEnd && requestedEnd > existingStart`. An edit excludes its own ID. It returns both professor and batch conflicts when applicable. Cancellation changes the status and keeps the lecture row for history. Rescheduling and cancellation also take a PostgreSQL row lock on the lecture inside their transactions. A waiting edit rechecks the committed status, so it cannot restore or silently rewrite a cancellation.
 
 The database migration adds separate GiST exclusion constraints for professor and batch bookings on each weekday. Each represents `[start, end)` as a numeric range of seconds. Adjacent lectures can touch. Only status 0 (Scheduled) participates. PostgreSQL protects simultaneous inserts and edits even when separate API requests pass the earlier read check. The service translates exclusion violations into 409.
 
+Student activation, deactivation and transfer lock the student profile before reading or changing its BatchId. Activation and transfer then lock the relevant batch. Batch deactivation locks the batch before checking for active students. This order makes a status check see the latest committed batch assignment and prevents an active student from ending up in an inactive batch during concurrent requests.
+
 Student timetables resolve the current batch through the signed-in student profile on each request. A transfer updates that profile's BatchId, so the next timetable request reflects the new batch. The timetable service joins the one shared Lecture row to its subject, professor and batch and projects a public DTO with `AsNoTracking`.
 
-## Round 3 frontend integration
+## Frontend integration
 
 `AuthContext` stores only the current public user response in memory. The route guard redirects new professor and student accounts to the required password-change form. The API client uses relative `/api` paths, same-origin cookies and a new anti-forgery token for every unsafe request. It parses plain-text and Problem Details errors, including structured scheduling conflicts. A 401 clears stale session state; a 403 leaves it intact. Successful password change signs out on the backend and the frontend returns to login.
 
 The Admin overview derives counts from existing professor, student, batch and timetable endpoints. Directory pages use small client-side filters and call the matching controller actions for all changes. The scheduling form loads subjects after a professor is selected, sends numeric `DayOfWeek` and local `HH:mm:ss` values, and displays both conflict types from the 409 response without discarding input. It does not decide availability itself.
 
 The timetable component sorts real lecture DTOs by weekday and start time. Its seven columns stack concurrent entries so independent lectures stay visible. A list view works on narrow screens and with assistive technology. There is no date navigation because lectures recur every week. Professor and Student pages use only their own authorized endpoints. `GET /api/student/profile` is a small read-only addition that returns the caller's batch name even if the batch has no lectures; it does not accept an ID parameter or need a migration.
+
+## Production request and cookie flow
+
+Kestrel can receive HTTPS directly or receive proxied traffic after TLS termination. When actual trusted proxy IPs are configured, forwarded scheme and client IP are processed before HTTPS redirection, HSTS and the login rate limiter. Other clients' forwarding headers are ignored. The deployment must prevent direct untrusted access to Kestrel and supply the real proxy addresses. Production cookies are Secure and the API rejects requests that still appear to be plain HTTP.
+
+Identity tickets use ASP.NET Core Data Protection. The optional external key directory lets a deployment preserve protected tickets across restarts. In Production a PFX certificate encrypts the file-based key ring; the certificate password comes from external secret configuration. If the hosting platform does not keep the default key ring and this directory is not configured, users may have to sign in again after restart. The hosting operator chooses durable storage, access controls, backup and certificate rotation for its platform.

@@ -67,6 +67,7 @@ public class LectureService(LectureFlowDbContext db)
         Lecture? lecture = null;
         if (id.HasValue)
         {
+            await db.Database.ExecuteSqlInterpolatedAsync($@"SELECT 1 FROM ""Lectures"" WHERE ""Id"" = {id.Value} FOR UPDATE");
             lecture = await db.Lectures.FindAsync(id.Value);
             if (lecture is null) return (null, "Missing", null);
             if (lecture.Status == LectureStatus.Cancelled) return (null, "Cancelled lectures cannot be edited.", null);
@@ -104,11 +105,14 @@ public class LectureService(LectureFlowDbContext db)
 
     public async Task<bool?> Cancel(int id)
     {
+        await using var tx = await db.Database.BeginTransactionAsync();
+        await db.Database.ExecuteSqlInterpolatedAsync($@"SELECT 1 FROM ""Lectures"" WHERE ""Id"" = {id} FOR UPDATE");
         var lecture = await db.Lectures.FindAsync(id);
         if (lecture is null) return null;
         if (lecture.Status == LectureStatus.Cancelled) return false;
         lecture.Status = LectureStatus.Cancelled;
         await db.SaveChangesAsync();
+        await tx.CommitAsync();
         return true;
     }
 }

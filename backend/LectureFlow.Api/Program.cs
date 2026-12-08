@@ -1,11 +1,23 @@
 using System.Threading.RateLimiting;
+using System.Net;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using LectureFlow.Api.Data;
 using LectureFlow.Api.Services;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.DataProtection;
+using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
+
+static bool InsideDirectory(string path, string directory)
+{
+    var relative = Path.GetRelativePath(directory, path);
+    return relative == "." || (!Path.IsPathRooted(relative) && relative != ".." &&
+        !relative.StartsWith($"..{Path.DirectorySeparatorChar}", StringComparison.Ordinal));
+}
 
 var bootstrap = args.Contains("--bootstrap-admin");
 var builder = WebApplication.CreateBuilder(args.Where(arg => arg != "--bootstrap-admin").ToArray());
@@ -24,6 +36,51 @@ if (!EF.IsDesignTime)
     }
 }
 builder.Services.AddDbContext<LectureFlowDbContext>(options => options.UseNpgsql(connection));
+var trustedProxyValues = builder.Configuration.GetSection("ReverseProxy:KnownProxies").GetChildren()
+    .Select(entry => entry.Value).Where(value => !string.IsNullOrWhiteSpace(value)).ToArray();
+var trustedProxies = new List<IPAddress>();
+foreach (var value in trustedProxyValues)
+{
+    if (!IPAddress.TryParse(value, out var address))
+        throw new InvalidOperationException("ReverseProxy:KnownProxies must contain IP addresses.");
+    trustedProxies.Add(address);
+}
+if (trustedProxies.Count > 0)
+    builder.Services.Configure<ForwardedHeadersOptions>(options =>
+    {
+        options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
+        options.ForwardLimit = 1;
+        options.KnownProxies.Clear();
+        options.KnownIPNetworks.Clear();
+        foreach (var address in trustedProxies) options.KnownProxies.Add(address);
+    });
+
+var keyDirectory = builder.Configuration["DataProtection:KeyDirectory"];
+if (!string.IsNullOrWhiteSpace(keyDirectory))
+{
+    if (!Path.IsPathFullyQualified(keyDirectory) || !Directory.Exists(keyDirectory) ||
+        InsideDirectory(keyDirectory, builder.Environment.ContentRootPath))
+        throw new InvalidOperationException("DataProtection:KeyDirectory must be an existing directory outside the application.");
+    var keys = builder.Services.AddDataProtection().SetApplicationName("LectureFlow");
+    keys.PersistKeysToFileSystem(new DirectoryInfo(keyDirectory));
+
+    var certificatePath = builder.Configuration["DataProtection:CertificatePath"];
+    var certificatePassword = builder.Configuration["DataProtection:CertificatePassword"];
+    if (!builder.Environment.IsDevelopment() &&
+        (string.IsNullOrWhiteSpace(certificatePath) || string.IsNullOrEmpty(certificatePassword)))
+        throw new InvalidOperationException("Configure a Data Protection certificate for the production key directory.");
+    if (!string.IsNullOrWhiteSpace(certificatePath))
+    {
+        if (!Path.IsPathFullyQualified(certificatePath) || !File.Exists(certificatePath) ||
+            InsideDirectory(certificatePath, builder.Environment.ContentRootPath))
+            throw new InvalidOperationException("DataProtection:CertificatePath must be an existing file outside the application.");
+        try { keys.ProtectKeysWithCertificate(X509CertificateLoader.LoadPkcs12FromFile(certificatePath, certificatePassword)); }
+        catch (CryptographicException)
+        {
+            throw new InvalidOperationException("The Data Protection certificate could not be loaded.");
+        }
+    }
+}
 var securePolicy = builder.Environment.IsDevelopment() ? CookieSecurePolicy.SameAsRequest : CookieSecurePolicy.Always;
 builder.Services.AddLectureFlowIdentity(securePolicy);
 builder.Services.AddAuthorization(options =>
@@ -60,6 +117,7 @@ if (bootstrap)
 }
 
 app.UseExceptionHandler();
+if (trustedProxies.Count > 0) app.UseForwardedHeaders();
 if (!app.Environment.IsDevelopment())
 {
     app.UseHsts();
@@ -104,7 +162,7 @@ app.Use(async (context, next) =>
     await next();
 });
 app.MapControllers();
-app.MapFallback("/api/{**path}", () => Results.NotFound());
+app.MapFallback("/api/{**path}", () => Results.NotFound()).AllowAnonymous();
 if (servesFrontend)
     app.MapFallbackToFile("index.html").AllowAnonymous();
 app.Run();

@@ -5,7 +5,7 @@ LectureFlow is a single-institute lecture scheduling portfolio project. The .NET
 ## Prerequisites
 
 - .NET 10 SDK and ASP.NET Core runtime.
-- PostgreSQL locally, using the existing postgres login. The automated tests also require initdb and pg_ctl on PATH.
+- PostgreSQL locally. The automated tests also require `initdb` and `pg_ctl` on PATH.
 - Node.js 22.12 or newer on a supported LTS line, with npm.
 - PowerShell 7.1+ for the masked credential prompts below.
 
@@ -13,7 +13,7 @@ The backend uses ASP.NET Core controllers, Identity, EF Core and Npgsql. The fro
 
 ## Database configuration and migration
 
-Start from the lectureFlow repository root. The API reads ConnectionStrings:LectureFlow from .NET User Secrets in Development. This checkout already has the connection configured for the lectureflow database with the postgres login.
+Start from the lectureFlow repository root. The API reads `ConnectionStrings:LectureFlow` from .NET User Secrets in Development. Use a local PostgreSQL account that can create the development database and apply migrations.
 
 For a fresh checkout, enter your connection locally with this masked prompt. Use the format Host=localhost;Port=5432;Database=lectureflow;Username=postgres;Password=<your password>.
 
@@ -25,9 +25,7 @@ $settings | ConvertTo-Json | dotnet user-secrets set --project backend/LectureFl
 Remove-Variable settings
 ```
 
-Confirm that PostgreSQL accepts connections through pgAdmin. On this machine a reachable server was available while the Windows service reported Stopped. Use the running server. If PostgreSQL is genuinely unavailable, start your installed server through its usual management interface.
-
-Run the existing migration. EF Core creates lectureflow if it is missing, then applies the schema and seeds the three roles.
+Confirm that PostgreSQL accepts connections, then apply the existing migrations. EF Core creates `lectureflow` if it is missing and seeds the three roles.
 
 ```powershell
 Set-Location backend
@@ -38,7 +36,7 @@ dotnet tool run dotnet-ef database update --project LectureFlow.Api
 if ($LASTEXITCODE -ne 0) { throw 'Database update failed.' }
 ```
 
-The existing migration is 20261207044830_InitialFoundation. Ordinary API startup does not apply migrations.
+The migrations are `InitialFoundation` and `Round2Core`. The latter adds batch uniqueness and PostgreSQL exclusion constraints for lecture overlaps. Ordinary API startup does not apply migrations.
 
 ## First administrator
 
@@ -90,7 +88,7 @@ dotnet package list --vulnerable --include-transitive
 
 The existing tests initialize isolated temporary PostgreSQL clusters with generated test credentials. They cover real Identity sign-in and sign-out, authorization, deactivation, lockout, rate limiting, anti-forgery protection, bootstrap provisioning and database constraints.
 
-Round 3 verification (2026-12-08): backend build succeeded with 0 warnings and 0 errors; the full isolated PostgreSQL integration suite passed 44/44 after the account email validation tests; EF Core reported no pending model changes. The student profile endpoint is covered by an authorization and empty-batch integration test.
+The integration tests create isolated temporary PostgreSQL clusters and never reset the development database. They also exercise account, batch and lecture concurrency and production configuration.
 
 From the frontend directory:
 
@@ -100,7 +98,9 @@ npm.cmd test
 npm.cmd audit
 ```
 
-The Round 3 frontend production build and API-client/email-format tests passed (3/3). The NuGet and npm audits reported no known vulnerabilities from their configured advisory sources at verification time.
+The frontend tests cover the API client and email format helper. Audit results describe the advisories available to the tools when they run; they are not a security guarantee.
+
+Round 4A verification: backend build and Release publish succeeded; the full isolated PostgreSQL suite passed 50/50 with no skipped tests; the frontend suite passed 3/3 and its production build succeeded. EF reported no pending model changes, and the read-only migration list showed `InitialFoundation` and `Round2Core` applied. NuGet and npm reported no known vulnerable packages from their configured advisory sources. A loopback production smoke test confirmed static assets, React deep links, API 404/401 responses, HSTS, CSP, API `no-store`, a Secure anti-forgery cookie and rejection of plain HTTP. Browser visual automation was unavailable because its tool connection closed, so the rendered appearance was not rechecked in this round.
 
 ## Same-origin deployment
 
@@ -112,7 +112,13 @@ Copy-Item -Path frontend/dist/* -Destination backend/LectureFlow.Api/wwwroot -Re
 dotnet publish backend/LectureFlow.Api -c Release
 ```
 
-Deploy the publish directory with Production as the environment and configure Kestrel HTTPS with a trusted certificate. Supply `ConnectionStrings__LectureFlow` through the host's secret-backed environment. Use the reviewed migration with separately authorized database credentials. For a new deployment, provide `BootstrapAdmin__Email` and `BootstrapAdmin__Password` only to the one-time invocation `dotnet LectureFlow.Api.dll --bootstrap-admin`, then launch `dotnet LectureFlow.Api.dll` under the runtime identity. The double underscore maps to the nested configuration key. Keep all credentials outside Vite and the frontend bundle.
+Deploy the publish directory with `ASPNETCORE_ENVIRONMENT=Production`. Terminate HTTPS at Kestrel or a trusted reverse proxy. For a proxy, set `ReverseProxy__KnownProxies__0` to its actual IP address; add further indexed addresses only when needed. The API trusts forwarded client IP and HTTPS scheme only from those addresses. Configure the proxy to send `X-Forwarded-For` and `X-Forwarded-Proto`, and keep Kestrel unreachable from untrusted clients. Do not guess proxy IPs. If no proxy is configured, Kestrel must receive HTTPS directly.
+
+Supply `ConnectionStrings__LectureFlow` through the deployment's secret configuration. Use `SSL Mode=VerifyFull` with the correct server certificate trust settings for hosted PostgreSQL. The runtime database identity needs only access to its existing application tables and sequences; use a separately authorized migration identity for schema changes and `btree_gist`. Apply migrations as a deployment step, not on normal API startup. The hosting operator is responsible for backups and a tested restore procedure.
+
+Persist Data Protection keys in an access-restricted directory outside the published application and repository. Set `DataProtection__KeyDirectory` to its absolute path, `DataProtection__CertificatePath` to an absolute path for a protected PFX certificate, and `DataProtection__CertificatePassword` through the deployment secret store. The certificate encrypts the persisted key ring. All instances sharing authentication cookies must share that protected key ring and application name. Without persistent keys, a host that loses its key ring on restart invalidates existing session cookies. The exact directory, certificate and proxy IP depend on the hosting provider; [Security](docs/SECURITY.md) lists the remaining responsibilities.
+
+For a new deployment, provide `BootstrapAdmin__Email` and `BootstrapAdmin__Password` only to the one-time invocation `dotnet LectureFlow.Api.dll --bootstrap-admin`, then remove them before normal startup. The double underscore maps to nested configuration keys. Keep all credentials outside Vite and the frontend bundle.
 
 ## API
 
@@ -129,11 +135,11 @@ Deploy the publish directory with Production as the environment and configure Ke
 State-changing browser requests send `X-CSRF-TOKEN` with the matching cookie. Authentication failures return 401, insufficient roles return 403, validation and CSRF failures return 400, and login throttling returns 429. There is no public registration endpoint.
 
 [Architecture and interview concepts](docs/ARCHITECTURE.md) · [Security controls and limitations](docs/SECURITY.md) · [Instructions for future implementation rounds](AGENTS.md)
-## Round 2 API and workflows
+## API and workflows
 
-Round 2 adds administrator resource management, professor-owned subjects, weekly lecture scheduling and personal timetables. The API retains Identity cookies and the existing anti-forgery header. Before every POST, PUT, PATCH or DELETE, call `GET /api/auth/csrf` and send its `requestToken` as `X-CSRF-TOKEN` with the same browser cookies.
+The API provides administrator resource management, professor-owned subjects, weekly lecture scheduling and personal timetables. It uses Identity cookies and the anti-forgery header. Before every POST, PUT, PATCH or DELETE, call `GET /api/auth/csrf` and send its `requestToken` as `X-CSRF-TOKEN` with the same browser cookies.
 
-New professor and student accounts receive an initial password from an administrator and a server-assigned role. Their first login returns `mustChangePassword: true`. Until they change it, normal application endpoints return 403. The frontend opens the password-change form. `POST /api/auth/change-password` accepts `{"currentPassword":"...","newPassword":"..."}`, applies the Identity password policy, invalidates the session and requires a new login. Administrators created during Round 1 keep normal access.
+New professor and student accounts receive an initial password from an administrator and a server-assigned role. Their first login returns `mustChangePassword: true`. Until they change it, normal application endpoints return 403. The frontend opens the password-change form. `POST /api/auth/change-password` accepts `{"currentPassword":"...","newPassword":"..."}`, applies the Identity password policy, invalidates the session and requires a new login. Existing administrators keep normal access.
 
 New professor and student addresses, edits to those addresses, and administrator bootstrap require a dotted domain with nonempty labels, such as `name+tag@faculty.institute.ac.in`. The form shows this requirement before sending an invalid address; direct API requests receive 400. This checks syntax, not mailbox ownership. Existing account records are left unchanged.
 
@@ -168,7 +174,7 @@ Weekdays use Sunday = 0 through Saturday = 6. Times use 24-hour institute-local 
 
 The application checks overlap when `requestedStart < existingEnd && requestedEnd > existingStart`. The Round2Core migration adds PostgreSQL exclusion constraints for scheduled lectures by professor and weekday and by batch and weekday. Half-open ranges allow back-to-back lectures. Resource row locks coordinate scheduling with account and batch deactivation. Existing overlapping scheduled lectures or duplicate normalized batch names must be resolved before this migration can apply.
 
-The Round2Core migration was applied to the configured local lectureflow database after read-only checks found no duplicate batch names or overlapping active lectures. The existing administrator account remained present. For another environment, run `dotnet tool run dotnet-ef database update --project LectureFlow.Api` from `backend` after reviewing the migration and confirming the configured database. The API does not migrate on startup. Use `dotnet test LectureFlow.slnx` for isolated PostgreSQL integration tests and `npm.cmd run build` from `frontend` for the web bundle.
+For another environment, run `dotnet tool run dotnet-ef database update --project LectureFlow.Api` from `backend` after reviewing the migration and confirming the configured database. In production, the migration identity must be permitted to create the `btree_gist` extension. Existing overlapping scheduled lectures or duplicate normalized batch names require deliberate correction before the migration can succeed.
 
 ## Web portal workflows
 
@@ -191,4 +197,4 @@ Use temporary accounts in a development or isolated test database; avoid changin
 4. Sign in as the student. Complete the initial password change, then check the assigned batch and timetable. Refresh the page to confirm session restoration. Test sign out and direct navigation to another role's route.
 5. Resize the browser to a narrow viewport to check the drawer, forms and timetable list. Verify an empty timetable in a new batch. All changes are sent to the real API; there are no mock records.
 
-Production hosting and infrastructure hardening remain Round 4 responsibilities.
+Production deployment, infrastructure choices and operational monitoring remain separate work.

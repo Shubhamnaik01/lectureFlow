@@ -75,7 +75,8 @@ public class ResourceService(LectureFlowDbContext db, UserManager<ApplicationUse
         (from student in db.Students.AsNoTracking()
          join user in db.Users.AsNoTracking() on student.UserId equals user.Id
          where student.Id == id
-         select new StudentResponse(student.Id, user.Name, user.Email!, user.IsActive, student.BatchId)).SingleOrDefaultAsync();    public Task<List<SubjectResponse>> ProfessorSubjects(int id) =>
+         select new StudentResponse(student.Id, user.Name, user.Email!, user.IsActive, student.BatchId)).SingleOrDefaultAsync();
+    public Task<List<SubjectResponse>> ProfessorSubjects(int id) =>
         db.Subjects.AsNoTracking().Where(s => s.ProfessorId == id).OrderBy(s => s.Name)
             .Select(s => new SubjectResponse(s.Id, s.ProfessorId, s.Name)).ToListAsync();
     public Task<bool> ActiveBatch(int id) => db.Batches.AnyAsync(b => b.Id == id && b.IsActive);
@@ -133,6 +134,10 @@ public class ResourceService(LectureFlowDbContext db, UserManager<ApplicationUse
     public async Task<bool?> SetAccountStatus(int id, string role, bool active)
     {
         await using var tx = await db.Database.BeginTransactionAsync();
+        // Student status and transfer both lock the profile first, so BatchId cannot change
+        // between the active-batch check and the Identity update.
+        if (role == Roles.Student)
+            await db.Database.ExecuteSqlInterpolatedAsync($@"SELECT 1 FROM ""Students"" WHERE ""Id"" = {id} FOR UPDATE");
         var userId = role == Roles.Professor
             ? await db.Professors.Where(p => p.Id == id).Select(p => (Guid?)p.UserId).SingleOrDefaultAsync()
             : await db.Students.Where(s => s.Id == id).Select(s => (Guid?)s.UserId).SingleOrDefaultAsync();
@@ -160,10 +165,11 @@ public class ResourceService(LectureFlowDbContext db, UserManager<ApplicationUse
     public async Task<string?> Transfer(int id, int batchId)
     {
         await using var tx = await db.Database.BeginTransactionAsync();
-        await db.Database.ExecuteSqlInterpolatedAsync($@"SELECT 1 FROM ""Batches"" WHERE ""Id"" = {batchId} FOR UPDATE");
-        if (!await ActiveBatch(batchId)) return "Active batch required.";
+        await db.Database.ExecuteSqlInterpolatedAsync($@"SELECT 1 FROM ""Students"" WHERE ""Id"" = {id} FOR UPDATE");
         var student = await db.Students.FindAsync(id);
         if (student is null) return "Missing";
+        await db.Database.ExecuteSqlInterpolatedAsync($@"SELECT 1 FROM ""Batches"" WHERE ""Id"" = {batchId} FOR UPDATE");
+        if (!await ActiveBatch(batchId)) return "Active batch required.";
         student.BatchId = batchId;
         await db.SaveChangesAsync();
         await tx.CommitAsync();
