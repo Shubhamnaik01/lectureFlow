@@ -59,6 +59,77 @@ public class Round2Tests(PostgresFixture database) : IDisposable
     private static int Id(JsonElement json) => json.GetProperty("id").GetInt32();
 
     [Fact]
+    public async Task Account_creation_and_editing_require_dotted_email_domains()
+    {
+        using var admin = await Login(Roles.Admin);
+        var batchResponse = await Write(admin, HttpMethod.Post, "/api/admin/batches",
+            new { name = "Email test " + Guid.NewGuid().ToString("N") });
+        Assert.Equal(HttpStatusCode.Created, batchResponse.StatusCode);
+        var batchId = Id(await Json(batchResponse));
+
+        var professorEmail = $"first.last+it-{Guid.NewGuid():N}@faculty.campus.example.ac.in";
+        var studentEmail = $"student_name-{Guid.NewGuid():N}@students.example.edu";
+        var professor = await Write(admin, HttpMethod.Post, "/api/admin/professors",
+            new { name = "Professor", email = professorEmail, password = Password });
+        var student = await Write(admin, HttpMethod.Post, "/api/admin/students",
+            new { name = "Student", email = studentEmail, password = Password, batchId });
+        Assert.Equal(HttpStatusCode.Created, professor.StatusCode);
+        Assert.Equal(HttpStatusCode.Created, student.StatusCode);
+        var professorId = Id(await Json(professor));
+        var studentId = Id(await Json(student));
+
+        var professorUpdatedEmail = $"prof.updated+it-{Guid.NewGuid():N}@dept.institute.edu";
+        var studentUpdatedEmail = $"student.updated-{Guid.NewGuid():N}@sub.example.ac.in";
+        Assert.Equal(HttpStatusCode.OK, (await Write(admin, HttpMethod.Put,
+            $"/api/admin/professors/{professorId}", new { name = "Professor", email = professorUpdatedEmail })).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await Write(admin, HttpMethod.Put,
+            $"/api/admin/students/{studentId}", new { name = "Student", email = studentUpdatedEmail })).StatusCode);
+
+        string[] invalidEmails = ["paras@nvn", "name@example..edu", "name@.example.edu",
+            "name@campus-.edu", "first..last@example.edu", "name@example.c"];
+        foreach (var invalidEmail in invalidEmails)
+        {
+            var professorCreation = await Write(admin, HttpMethod.Post, "/api/admin/professors",
+                new { name = "Invalid", email = invalidEmail, password = Password });
+            var studentCreation = await Write(admin, HttpMethod.Post, "/api/admin/students",
+                new { name = "Invalid", email = invalidEmail, password = Password, batchId });
+            var professorEdit = await Write(admin, HttpMethod.Put, $"/api/admin/professors/{professorId}",
+                new { name = "Professor", email = invalidEmail });
+            var studentEdit = await Write(admin, HttpMethod.Put, $"/api/admin/students/{studentId}",
+                new { name = "Student", email = invalidEmail });
+            Assert.Equal(HttpStatusCode.BadRequest, professorCreation.StatusCode);
+            Assert.Equal(HttpStatusCode.BadRequest, studentCreation.StatusCode);
+            Assert.Equal(HttpStatusCode.BadRequest, professorEdit.StatusCode);
+            Assert.Equal(HttpStatusCode.BadRequest, studentEdit.StatusCode);
+            Assert.Contains("dotted domain", await professorCreation.Content.ReadAsStringAsync());
+        }
+
+        var unchangedProfessor = await admin.GetFromJsonAsync<JsonElement>($"/api/admin/professors/{professorId}");
+        var unchangedStudent = await admin.GetFromJsonAsync<JsonElement>($"/api/admin/students/{studentId}");
+        Assert.Equal(professorUpdatedEmail, unchangedProfessor.GetProperty("email").GetString());
+        Assert.Equal(studentUpdatedEmail, unchangedStudent.GetProperty("email").GetString());
+    }
+
+    [Fact]
+    public async Task Student_profile_shows_own_batch_even_without_lectures_and_rejects_other_roles()
+    {
+        using var admin = await Login(Roles.Admin);
+        var name = "Empty group " + Guid.NewGuid().ToString("N");
+        var batch = await Write(admin, HttpMethod.Post, "/api/admin/batches", new { name });
+        Assert.Equal(HttpStatusCode.Created, batch.StatusCode);
+        var batchId = Id(await Json(batch));
+        using var student = await Login(Roles.Student, batchId);
+        var profile = await student.GetFromJsonAsync<JsonElement>("/api/student/profile");
+        Assert.Equal(batchId, profile.GetProperty("batchId").GetInt32());
+        Assert.Equal(name, profile.GetProperty("batchName").GetString());
+        Assert.True(profile.GetProperty("batchIsActive").GetBoolean());
+        Assert.Empty((await student.GetFromJsonAsync<JsonElement>("/api/student/timetable")).EnumerateArray());
+        Assert.Equal(HttpStatusCode.Forbidden, (await admin.GetAsync("/api/student/profile")).StatusCode);
+        using var anonymous = Client();
+        Assert.Equal(HttpStatusCode.Unauthorized, (await anonymous.GetAsync("/api/student/profile")).StatusCode);
+    }
+
+    [Fact]
     public async Task Accounts_batches_and_password_change_enforce_roles_and_transactions()
     {
         using var admin = await Login(Roles.Admin);

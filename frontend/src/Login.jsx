@@ -1,9 +1,11 @@
 import { useState } from 'react'
 import { ArrowRight, Eye, EyeOff, KeyRound, LockKeyhole, Mail } from 'lucide-react'
 import { useAuth } from './AuthContext'
+import { useLocation } from 'react-router-dom'
 
 export default function Login() {
   const { login } = useAuth()
+  const location = useLocation()
   const [visible, setVisible] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -28,11 +30,12 @@ export default function Login() {
     }
   }
 
-  return <main className="login-main">
+  return <div className="auth-page"><header className="auth-brand"><span className="brand-mark"><KeyRound size={20} /></span>LectureFlow</header><main className="login-main">
     <section className="login-card" aria-labelledby="login-title">
       <div className="key-tile"><KeyRound size={24} /></div>
       <h1 id="login-title">Welcome back</h1>
       <p className="intro">Sign in with your institute account.</p>
+      {location.state?.notice && <p role="status" className="notice-box notice-success">{location.state.notice}</p>}
       <form onSubmit={submit}>
         <label htmlFor="email">Email address</label>
         <div className="input-wrap"><Mail size={18} />
@@ -50,5 +53,5 @@ export default function Login() {
       </form>
       <p className="account-help">Need access? Contact your institute administrator.</p>
     </section>
-  </main>
+  </main></div>
 }

@@ -11,6 +11,20 @@ namespace LectureFlow.Tests;
 // Bootstrap needs a database with no administrators, independent of the HTTP tests.
 public class BootstrapTests(PostgresFixture fixture) : IClassFixture<PostgresFixture>
 {
+    [Theory]
+    [InlineData("paras@nvn")]
+    [InlineData("admin@example..edu")]
+    public async Task Bootstrap_rejects_email_without_a_valid_dotted_domain(string email)
+    {
+        using var factory = fixture.CreateFactory();
+        using var scope = factory.Services.CreateScope();
+        var config = new ConfigurationManager();
+        config["BootstrapAdmin:Email"] = email;
+        config["BootstrapAdmin:Password"] = "StrongBootstrapPassword9!";
+        var provisioning = ActivatorUtilities.CreateInstance<AdminProvisioning>(scope.ServiceProvider, config);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => provisioning.RunAsync());
+    }
+
     [Fact]
     public async Task Bootstrap_refuses_existing_account_then_creates_only_one_administrator()
     {

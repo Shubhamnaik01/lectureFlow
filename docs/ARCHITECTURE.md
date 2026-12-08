@@ -6,7 +6,9 @@ React sends JSON over same-origin HTTP to ASP.NET Core controllers. Controllers 
 
 | Location | Responsibility |
 | --- | --- |
-| frontend/src | Login form, session context, role routes, loading and error handling |
+| frontend/src | API client, session context, role routes, format helpers and page data hook |
+| frontend/src/components | Responsive shell, accessible dialogs, form controls and weekly timetable |
+| frontend/src/pages | Admin, Professor, Student and account pages |
 | frontend/vite.config.js | React and Tailwind builds, localhost API proxy |
 | backend/LectureFlow.Api/Program.cs | Dependency registration, configuration checks, HTTP pipeline, bootstrap command |
 | Controllers and DTOs | Routes, status codes, validated input and public response shapes |
@@ -38,8 +40,8 @@ Both professor/day/start and batch/day/start have indexes. They support timetabl
 1. On load, React asks GET /api/auth/me for the current session. A 401 opens the login page. Connection failures show a retry action.
 2. Before a write, the browser fetches GET /api/auth/csrf. ASP.NET Core sets a cookie and returns an identity-bound request token. The client immediately sends the token in X-CSRF-TOKEN.
 3. POST /api/auth/login passes the validated email and password to Identity. A successful sign-in sets the protected session cookie and returns a small public user DTO. React keeps that DTO in memory.
-4. Cookie middleware validates the security stamp and active flag and rebuilds claims from the current account. Authorization checks roles before controller execution. The workspace page loads its matching protected API route. A cross-role URL opens the access-restricted page.
-5. GET /api/auth/me takes its identity exclusively from HttpContext.User. There is no user ID selector. Future academic reads and writes need an explicit ownership or batch predicate before returning or changing a record.
+4. Cookie middleware validates the security stamp and active flag and rebuilds claims from the current account. Authorization checks roles before controller execution. React routes users to their role's shell. A cross-role URL opens the access-restricted page, while the API still enforces the real boundary.
+5. GET /api/auth/me takes its identity exclusively from HttpContext.User. Personal subject, timetable and student profile endpoints also derive ownership from this identity.
 6. For logout, React obtains a fresh token for the current identity. POST /api/auth/logout expires the cookie and React clears its state.
 
 The Vite proxy forwards /api locally. In deployment the API can serve built static files from wwwroot and send index.html for client-side navigation. API paths have a separate fallback. Same-origin requests work with cookies and require no cross-origin allowlist.
@@ -56,6 +58,8 @@ The Vite proxy forwards /api locally. In deployment the API can serve built stat
 
 An administrator creates a professor or student through the resource controller. The resource service validates the batch when needed, starts a database transaction, asks Identity to create the user and assign its server-selected role, creates the profile and commits. A failed Identity operation or database write rolls back the transaction. New accounts carry `MustChangePassword`. The HTTP pipeline blocks their academic endpoints until Identity changes the initial password. Password changes update the security stamp and sign out the current browser.
 
+Account creation and editing DTOs apply `DottedEmailAddressAttribute`, which checks the local part and requires a dotted domain with nonempty labels. The bootstrap command uses the same rule. The React account form mirrors it for immediate feedback, while controller validation remains authoritative for direct API requests. Existing account rows are not rewritten.
+
 Professor subject endpoints resolve the profile from the signed-in user's Identity ID. Every update or delete filters by both subject ID and that professor ID. Administrators have a read-only professor-subject route. Renaming a subject changes the name returned by lecture and timetable joins. A subject referenced by any lecture, including a cancelled one, stays in the database.
 
 For scheduling, the administrator sends professor, subject, batch, weekday and local start/end time. The service locks the professor and batch rows, checks active status and subject ownership, then queries scheduled lectures with `requestedStart < existingEnd && requestedEnd > existingStart`. An edit excludes its own ID. It returns both professor and batch conflicts when applicable. Cancellation changes the status and keeps the lecture row for history.
@@ -63,3 +67,11 @@ For scheduling, the administrator sends professor, subject, batch, weekday and l
 The database migration adds separate GiST exclusion constraints for professor and batch bookings on each weekday. Each represents `[start, end)` as a numeric range of seconds. Adjacent lectures can touch. Only status 0 (Scheduled) participates. PostgreSQL protects simultaneous inserts and edits even when separate API requests pass the earlier read check. The service translates exclusion violations into 409.
 
 Student timetables resolve the current batch through the signed-in student profile on each request. A transfer updates that profile's BatchId, so the next timetable request reflects the new batch. The timetable service joins the one shared Lecture row to its subject, professor and batch and projects a public DTO with `AsNoTracking`.
+
+## Round 3 frontend integration
+
+`AuthContext` stores only the current public user response in memory. The route guard redirects new professor and student accounts to the required password-change form. The API client uses relative `/api` paths, same-origin cookies and a new anti-forgery token for every unsafe request. It parses plain-text and Problem Details errors, including structured scheduling conflicts. A 401 clears stale session state; a 403 leaves it intact. Successful password change signs out on the backend and the frontend returns to login.
+
+The Admin overview derives counts from existing professor, student, batch and timetable endpoints. Directory pages use small client-side filters and call the matching controller actions for all changes. The scheduling form loads subjects after a professor is selected, sends numeric `DayOfWeek` and local `HH:mm:ss` values, and displays both conflict types from the 409 response without discarding input. It does not decide availability itself.
+
+The timetable component sorts real lecture DTOs by weekday and start time. Its seven columns stack concurrent entries so independent lectures stay visible. A list view works on narrow screens and with assistive technology. There is no date navigation because lectures recur every week. Professor and Student pages use only their own authorized endpoints. `GET /api/student/profile` is a small read-only addition that returns the caller's batch name even if the batch has no lectures; it does not accept an ID parameter or need a migration.

@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useState } from 'react'
-import { api, post } from './api'
+import { api, post, setUnauthorizedHandler } from './api'
 
 const AuthContext = createContext(null)
 export const useAuth = () => useContext(AuthContext)
@@ -19,7 +19,11 @@ export function AuthProvider({ children }) {
     }
   }
 
-  useEffect(() => { void refresh() }, [])
+  useEffect(() => {
+    setUnauthorizedHandler(() => setUser(null))
+    void refresh()
+    return () => setUnauthorizedHandler(() => {})
+  }, [])
 
   async function login(email, password) {
     setUser(await post('auth/login', { email, password }))
@@ -31,5 +35,10 @@ export function AuthProvider({ children }) {
     setUser(null)
   }
 
-  return <AuthContext.Provider value={{ user, state, refresh, login, logout }}>{children}</AuthContext.Provider>
+  async function changePassword(currentPassword, newPassword) {
+    await post('auth/change-password', { currentPassword, newPassword })
+    setUser(null)
+  }
+
+  return <AuthContext.Provider value={{ user, state, refresh, login, logout, changePassword }}>{children}</AuthContext.Provider>
 }
