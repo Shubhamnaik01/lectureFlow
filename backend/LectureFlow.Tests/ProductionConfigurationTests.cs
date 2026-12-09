@@ -50,6 +50,23 @@ public class ProductionConfigurationTests(PostgresFixture database)
     }
 
     [Fact]
+    public async Task Liveness_works_without_forwarded_headers_but_other_plain_http_requests_do_not()
+    {
+        using var factory = new ConfiguredFactory(database.ConnectionString, IPAddress.Parse("192.0.2.11"));
+        using var client = factory.CreateClient(new WebApplicationFactoryClientOptions
+            { BaseAddress = new Uri("http://lectureflow.test"), AllowAutoRedirect = false });
+
+        using var live = await client.GetAsync("/health/live");
+        Assert.Equal(HttpStatusCode.OK, live.StatusCode);
+        Assert.Equal(string.Empty, await live.Content.ReadAsStringAsync());
+
+        using var api = await client.GetAsync("/api/auth/csrf");
+        Assert.Equal(HttpStatusCode.BadRequest, api.StatusCode);
+        using var unsafeHealth = await client.PostAsync("/health/live", new StringContent(""));
+        Assert.Equal(HttpStatusCode.BadRequest, unsafeHealth.StatusCode);
+    }
+
+    [Fact]
     public async Task Only_a_configured_proxy_can_supply_the_https_scheme()
     {
         using var trustedFactory = new ConfiguredFactory(database.ConnectionString, IPAddress.Parse("192.0.2.10"));

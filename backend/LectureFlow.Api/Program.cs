@@ -19,6 +19,9 @@ static bool InsideDirectory(string path, string directory)
         !relative.StartsWith($"..{Path.DirectorySeparatorChar}", StringComparison.Ordinal));
 }
 
+static bool IsLivenessRequest(HttpContext context) =>
+    HttpMethods.IsGet(context.Request.Method) && context.Request.Path == "/health/live";
+
 var bootstrap = args.Contains("--bootstrap-admin");
 var builder = WebApplication.CreateBuilder(args.Where(arg => arg != "--bootstrap-admin").ToArray());
 var connection = builder.Configuration.GetConnectionString("LectureFlow");
@@ -121,11 +124,12 @@ if (trustedProxies.Count > 0) app.UseForwardedHeaders();
 if (!app.Environment.IsDevelopment())
 {
     app.UseHsts();
-    app.UseHttpsRedirection();
+    // Render's internal HTTP probe may not carry browser forwarding headers.
+    app.UseWhen(context => !IsLivenessRequest(context), branch => branch.UseHttpsRedirection());
 }
 app.Use(async (context, next) =>
 {
-    if (!app.Environment.IsDevelopment() && !context.Request.IsHttps)
+    if (!app.Environment.IsDevelopment() && !context.Request.IsHttps && !IsLivenessRequest(context))
     {
         context.Response.StatusCode = StatusCodes.Status400BadRequest;
         return;
