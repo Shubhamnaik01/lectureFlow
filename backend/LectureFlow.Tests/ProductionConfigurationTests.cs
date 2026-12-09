@@ -1,10 +1,15 @@
 using System.Net;
+using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using LectureFlow.Api.DTOs;
+using LectureFlow.Api.Models;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.Identity;
 using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
@@ -13,32 +18,42 @@ namespace LectureFlow.Tests;
 [Collection("PostgreSQL")]
 public class ProductionConfigurationTests(PostgresFixture database)
 {
-    private sealed class RemoteAddressFilter(IPAddress address) : IStartupFilter
+    private sealed class RemoteAddressFilter(IPAddress address, Action<HttpContext>? observe = null) : IStartupFilter
     {
         public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>
         {
-            app.Use((context, following) =>
+            app.Use(async (context, following) =>
             {
                 context.Connection.RemoteIpAddress = address;
-                return following();
+                await following();
+                observe?.Invoke(context);
             });
             next(app);
         };
     }
 
     private sealed class ConfiguredFactory(string connection, IPAddress? remoteAddress = null,
-        string? keyDirectory = null, string? certificatePath = null, string? certificatePassword = null)
+        string? keyDirectory = null, string? certificatePath = null, string? certificatePassword = null,
+        bool useTrustedProxy = true, IReadOnlyDictionary<string, string>? additionalSettings = null,
+        string? contentRoot = null, string environment = "Testing", Action<HttpContext>? observe = null)
         : WebApplicationFactory<Program>
     {
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
-            builder.UseEnvironment("Testing");
+            builder.UseEnvironment(environment);
             builder.UseSetting("ConnectionStrings:LectureFlow", connection);
+            if (contentRoot is not null)
+            {
+                builder.UseContentRoot(contentRoot);
+                builder.UseWebRoot("wwwroot");
+            }
+            if (additionalSettings is not null)
+                foreach (var (key, value) in additionalSettings) builder.UseSetting(key, value);
             if (remoteAddress is not null)
             {
-                builder.UseSetting("ReverseProxy:KnownProxies:0", "192.0.2.10");
+                if (useTrustedProxy) builder.UseSetting("ReverseProxy:KnownProxies:0", "192.0.2.10");
                 builder.ConfigureServices(services => services.AddSingleton<IStartupFilter>(
-                    new RemoteAddressFilter(remoteAddress)));
+                    new RemoteAddressFilter(remoteAddress, observe)));
             }
             if (keyDirectory is not null)
             {
@@ -48,6 +63,14 @@ public class ProductionConfigurationTests(PostgresFixture database)
             }
         }
     }
+
+    private static Dictionary<string, string> RenderSettings(int? loginLimit = null) => new()
+    {
+        ["Hosting:RenderEdgeHttps"] = "true",
+        ["RENDER"] = "true",
+        ["RENDER_SERVICE_TYPE"] = "web",
+        ["Hosting:RenderSharedLoginPermitLimit"] = (loginLimit ?? 10).ToString()
+    };
 
     [Fact]
     public async Task Liveness_works_without_forwarded_headers_but_other_plain_http_requests_do_not()
@@ -124,6 +147,167 @@ public class ProductionConfigurationTests(PostgresFixture database)
         Assert.Equal(HttpStatusCode.TooManyRequests, limited.StatusCode);
         using var otherClient = await Attempt("198.51.100.26");
         Assert.Equal(HttpStatusCode.BadRequest, otherClient.StatusCode);
+    }
+
+    [Fact]
+    public async Task Render_mode_sets_https_without_accepting_caller_forwarding_headers()
+    {
+        IPAddress? observedAddress = null;
+        using var factory = new ConfiguredFactory(database.ConnectionString,
+            remoteAddress: IPAddress.Parse("192.0.2.11"), useTrustedProxy: false,
+            additionalSettings: RenderSettings(), environment: "Production",
+            observe: context => observedAddress = context.Connection.RemoteIpAddress);
+        using var client = factory.CreateClient(new WebApplicationFactoryClientOptions
+            { BaseAddress = new Uri("http://lectureflow.test"), AllowAutoRedirect = false });
+
+        using var csrfRequest = new HttpRequestMessage(HttpMethod.Get, "/api/auth/csrf");
+        csrfRequest.Headers.Add("X-Forwarded-Proto", "http");
+        csrfRequest.Headers.Add("X-Forwarded-For", "198.51.100.25");
+        using var csrf = await client.SendAsync(csrfRequest);
+        Assert.Equal(HttpStatusCode.OK, csrf.StatusCode);
+        Assert.Equal(IPAddress.Parse("192.0.2.11"), observedAddress);
+        Assert.True(csrf.Headers.Contains("Strict-Transport-Security"));
+        Assert.Contains(csrf.Headers.GetValues("Set-Cookie"), value =>
+            value.Contains("LectureFlow.Antiforgery") &&
+            value.Contains("secure", StringComparison.OrdinalIgnoreCase) &&
+            value.Contains("httponly", StringComparison.OrdinalIgnoreCase));
+        var antiforgeryCookie = Assert.Single(csrf.Headers.GetValues("Set-Cookie"),
+            value => value.StartsWith("LectureFlow.Antiforgery=")).Split(';')[0];
+        var token = (await csrf.Content.ReadFromJsonAsync<AntiforgeryResponse>())!.RequestToken;
+
+        var email = $"{Guid.NewGuid():N}@example.test";
+        var password = Convert.ToHexString(RandomNumberGenerator.GetBytes(20)) + "a9!";
+        using (var scope = factory.Services.CreateScope())
+        {
+            var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+            var user = new ApplicationUser { Name = "Render test", UserName = email, Email = email };
+            Assert.True((await users.CreateAsync(user, password)).Succeeded);
+            Assert.True((await users.AddToRoleAsync(user, Roles.Admin)).Succeeded);
+        }
+        using var loginRequest = new HttpRequestMessage(HttpMethod.Post, "/api/auth/login");
+        loginRequest.Headers.Add("X-CSRF-TOKEN", token);
+        loginRequest.Headers.Add("Cookie", antiforgeryCookie);
+        loginRequest.Headers.Add("X-Forwarded-Proto", "http");
+        loginRequest.Headers.Add("X-Forwarded-For", "203.0.113.50");
+        loginRequest.Content = JsonContent.Create(new LoginRequest(email, password));
+        using var login = await client.SendAsync(loginRequest);
+        Assert.Equal(HttpStatusCode.OK, login.StatusCode);
+        Assert.Equal(IPAddress.Parse("192.0.2.11"), observedAddress);
+        Assert.Contains(login.Headers.GetValues("Set-Cookie"), value =>
+            value.StartsWith("LectureFlow.Session=") &&
+            value.Contains("secure", StringComparison.OrdinalIgnoreCase) &&
+            value.Contains("httponly", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public async Task Render_mode_shares_a_configurable_login_limit_without_trusting_client_ip_headers()
+    {
+        using var factory = new ConfiguredFactory(database.ConnectionString,
+            remoteAddress: IPAddress.Parse("192.0.2.11"), useTrustedProxy: false,
+            additionalSettings: RenderSettings(loginLimit: 2), environment: "Production");
+        using var client = factory.CreateClient(new WebApplicationFactoryClientOptions
+            { BaseAddress = new Uri("http://lectureflow.test"), AllowAutoRedirect = false });
+
+        async Task<HttpResponseMessage> Attempt(string claimedAddress)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, "/api/auth/login");
+            request.Headers.Add("X-Forwarded-Proto", "https");
+            request.Headers.Add("X-Forwarded-For", claimedAddress);
+            request.Content = JsonContent.Create(new { });
+            return await client.SendAsync(request);
+        }
+
+        using var first = await Attempt("198.51.100.25");
+        using var second = await Attempt("203.0.113.50");
+        using var limited = await Attempt("192.0.2.99");
+        Assert.Equal(HttpStatusCode.BadRequest, first.StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, second.StatusCode);
+        Assert.Equal(HttpStatusCode.TooManyRequests, limited.StatusCode);
+    }
+
+    [Fact]
+    public async Task Password_change_deep_link_and_assets_remain_available_while_academic_api_is_blocked()
+    {
+        var root = Directory.CreateTempSubdirectory("lectureflow-spa-test-");
+        try
+        {
+            var webRoot = Directory.CreateDirectory(Path.Combine(root.FullName, "wwwroot"));
+            Directory.CreateDirectory(Path.Combine(webRoot.FullName, "assets"));
+            await File.WriteAllTextAsync(Path.Combine(webRoot.FullName, "index.html"), "<html>LectureFlow test shell</html>");
+            await File.WriteAllTextAsync(Path.Combine(webRoot.FullName, "assets", "app.css"), "body { color: navy; }");
+            using var factory = new ConfiguredFactory(database.ConnectionString,
+                additionalSettings: RenderSettings(), contentRoot: root.FullName, environment: "Production");
+            using var client = factory.CreateClient(new WebApplicationFactoryClientOptions
+                { BaseAddress = new Uri("http://lectureflow.test"), AllowAutoRedirect = false });
+
+            var email = $"{Guid.NewGuid():N}@example.test";
+            var password = Convert.ToHexString(RandomNumberGenerator.GetBytes(20)) + "a9!";
+            using (var scope = factory.Services.CreateScope())
+            {
+                var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+                var user = new ApplicationUser
+                    { Name = "Initial password test", UserName = email, Email = email, MustChangePassword = true };
+                Assert.True((await users.CreateAsync(user, password)).Succeeded);
+                Assert.True((await users.AddToRoleAsync(user, Roles.Admin)).Succeeded);
+            }
+            using var csrf = await client.GetAsync("/api/auth/csrf");
+            var token = (await csrf.Content.ReadFromJsonAsync<AntiforgeryResponse>())!.RequestToken;
+            var antiforgeryCookie = Assert.Single(csrf.Headers.GetValues("Set-Cookie"),
+                value => value.StartsWith("LectureFlow.Antiforgery=")).Split(';')[0];
+            using var loginRequest = new HttpRequestMessage(HttpMethod.Post, "/api/auth/login");
+            loginRequest.Headers.Add("X-CSRF-TOKEN", token);
+            loginRequest.Headers.Add("Cookie", antiforgeryCookie);
+            loginRequest.Content = JsonContent.Create(new LoginRequest(email, password));
+            using var login = await client.SendAsync(loginRequest);
+            Assert.Equal(HttpStatusCode.OK, login.StatusCode);
+            var sessionCookie = Assert.Single(login.Headers.GetValues("Set-Cookie"),
+                value => value.StartsWith("LectureFlow.Session=")).Split(';')[0];
+
+            async Task<HttpResponseMessage> AuthenticatedGet(string path)
+            {
+                using var request = new HttpRequestMessage(HttpMethod.Get, path);
+                request.Headers.Add("Cookie", sessionCookie);
+                return await client.SendAsync(request);
+            }
+
+            using var deepLink = await AuthenticatedGet("/change-password");
+            Assert.Equal(HttpStatusCode.OK, deepLink.StatusCode);
+            Assert.Contains("LectureFlow test shell", await deepLink.Content.ReadAsStringAsync());
+            using var asset = await AuthenticatedGet("/assets/app.css");
+            Assert.Equal(HttpStatusCode.OK, asset.StatusCode);
+            using var academicApi = await AuthenticatedGet("/api/workspaces/admin");
+            Assert.Equal(HttpStatusCode.Forbidden, academicApi.StatusCode);
+            using var unknownApi = await AuthenticatedGet("/api/not-a-route");
+            Assert.Equal(HttpStatusCode.NotFound, unknownApi.StatusCode);
+            Assert.NotEqual("text/html", unknownApi.Content.Headers.ContentType?.MediaType);
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public void Render_mode_rejects_ambiguous_or_unsupported_hosting_settings()
+    {
+        var cases = new List<(Dictionary<string, string> Settings, string Environment, bool TrustedProxy)>();
+        var missingRender = RenderSettings(); missingRender.Remove("RENDER");
+        cases.Add((missingRender, "Production", false));
+        var privateService = RenderSettings(); privateService["RENDER_SERVICE_TYPE"] = "pserv";
+        cases.Add((privateService, "Production", false));
+        cases.Add((RenderSettings(), "Development", false));
+        cases.Add((RenderSettings(), "Production", true));
+        var unrestrictedForwarding = RenderSettings(); unrestrictedForwarding["FORWARDEDHEADERS_ENABLED"] = "true";
+        cases.Add((unrestrictedForwarding, "Production", false));
+        var invalidLimit = RenderSettings(); invalidLimit["Hosting:RenderSharedLoginPermitLimit"] = "0";
+        cases.Add((invalidLimit, "Production", false));
+        cases.Add((new Dictionary<string, string> { ["Hosting:RenderEdgeHttps"] = "maybe" }, "Production", false));
+        cases.Add((new Dictionary<string, string> { ["Hosting:RenderSharedLoginPermitLimit"] = "2" }, "Production", false));
+
+        foreach (var (settings, environment, trustedProxy) in cases)
+        {
+            using var factory = new ConfiguredFactory(database.ConnectionString,
+                remoteAddress: trustedProxy ? IPAddress.Parse("192.0.2.10") : null,
+                additionalSettings: settings, environment: environment);
+            Assert.Throws<InvalidOperationException>(() => factory.CreateClient());
+        }
     }
 
     [Fact]

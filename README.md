@@ -104,7 +104,7 @@ Round 4A verification: backend build and Release publish succeeded; the full iso
 
 ## Same-origin deployment
 
-For the selected Render Free and Neon Free portfolio deployment, follow [the deployment preparation guide](docs/DEPLOYMENT.md). It includes the Docker build, Neon role and migration steps, Render settings, and a proxy-trust blocker to resolve before public authentication. The instructions below describe the general manual publish path.
+For the Render Free and Neon Free portfolio deployment, follow [the deployment guide](docs/DEPLOYMENT.md). It covers the Docker build, Neon roles and migrations, and the opt-in Render Free HTTPS edge setting. The instructions below describe the general manual publish path.
 
 Build the frontend, then copy its dist contents into the API's wwwroot **before publishing**. From the repository root after the frontend build:
 

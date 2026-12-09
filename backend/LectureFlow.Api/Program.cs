@@ -3,11 +3,13 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using LectureFlow.Api.Data;
+using LectureFlow.Api.Controllers;
 using LectureFlow.Api.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.Controllers;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
@@ -24,6 +26,20 @@ static bool IsLivenessRequest(HttpContext context) =>
 
 var bootstrap = args.Contains("--bootstrap-admin");
 var builder = WebApplication.CreateBuilder(args.Where(arg => arg != "--bootstrap-admin").ToArray());
+var renderModeValue = builder.Configuration["Hosting:RenderEdgeHttps"];
+if (!string.IsNullOrWhiteSpace(renderModeValue) && !bool.TryParse(renderModeValue, out _))
+    throw new InvalidOperationException("Hosting:RenderEdgeHttps must be true or false.");
+var renderEdgeHttps = bool.TryParse(renderModeValue, out var enabled) && enabled;
+var sharedLoginLimitValue = builder.Configuration["Hosting:RenderSharedLoginPermitLimit"];
+if (!renderEdgeHttps && !string.IsNullOrWhiteSpace(sharedLoginLimitValue))
+    throw new InvalidOperationException("Hosting:RenderSharedLoginPermitLimit requires Render edge HTTPS mode.");
+if (renderEdgeHttps && (!builder.Environment.IsProduction() ||
+    builder.Configuration["RENDER"] != "true" || builder.Configuration["RENDER_SERVICE_TYPE"] != "web"))
+    throw new InvalidOperationException("Render edge HTTPS mode requires a Production Render web service.");
+var sharedLoginLimit = 10;
+if (renderEdgeHttps && !string.IsNullOrWhiteSpace(sharedLoginLimitValue) &&
+    (!int.TryParse(sharedLoginLimitValue, out sharedLoginLimit) || sharedLoginLimit is < 1 or > 20))
+    throw new InvalidOperationException("Hosting:RenderSharedLoginPermitLimit must be between 1 and 20.");
 var connection = builder.Configuration.GetConnectionString("LectureFlow");
 if (!EF.IsDesignTime)
 {
@@ -48,6 +64,10 @@ foreach (var value in trustedProxyValues)
         throw new InvalidOperationException("ReverseProxy:KnownProxies must contain IP addresses.");
     trustedProxies.Add(address);
 }
+if (renderEdgeHttps && (trustedProxies.Count > 0 ||
+    string.Equals(builder.Configuration["FORWARDEDHEADERS_ENABLED"], "true", StringComparison.OrdinalIgnoreCase) ||
+    string.Equals(builder.Configuration["ASPNETCORE_FORWARDEDHEADERS_ENABLED"], "true", StringComparison.OrdinalIgnoreCase)))
+    throw new InvalidOperationException("Render edge HTTPS mode cannot use forwarded-header processing or trusted proxies.");
 if (trustedProxies.Count > 0)
     builder.Services.Configure<ForwardedHeadersOptions>(options =>
     {
@@ -101,8 +121,12 @@ builder.Services.AddRateLimiter(options =>
 {
     options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
     options.AddPolicy("login", context => RateLimitPartition.GetFixedWindowLimiter(
-        context.Connection.RemoteIpAddress?.ToString() ?? "local",
-        _ => new FixedWindowRateLimiterOptions { PermitLimit = 10, Window = TimeSpan.FromMinutes(1) }));
+        renderEdgeHttps ? "render-shared" : context.Connection.RemoteIpAddress?.ToString() ?? "local",
+        _ => new FixedWindowRateLimiterOptions
+        {
+            PermitLimit = renderEdgeHttps ? sharedLoginLimit : 10,
+            Window = TimeSpan.FromMinutes(1)
+        }));
 });
 builder.Services.AddProblemDetails();
 builder.Services.AddScoped<AuthService>();
@@ -120,6 +144,14 @@ if (bootstrap)
 }
 
 app.UseExceptionHandler();
+if (renderEdgeHttps)
+    app.Use((context, next) =>
+    {
+        // Render Free routes public traffic through its HTTPS-enforcing edge.
+        // Do not use caller-supplied forwarding headers as evidence of scheme or client IP.
+        context.Request.Scheme = "https";
+        return next(context);
+    });
 if (trustedProxies.Count > 0) app.UseForwardedHeaders();
 if (!app.Environment.IsDevelopment())
 {
@@ -153,7 +185,9 @@ app.UseAuthentication();
 app.UseAuthorization();
 app.Use(async (context, next) =>
 {
-    if (context.User.Identity?.IsAuthenticated == true && !context.Request.Path.StartsWithSegments("/api/auth"))
+    var controller = context.GetEndpoint()?.Metadata.GetMetadata<ControllerActionDescriptor>();
+    if (context.User.Identity?.IsAuthenticated == true &&
+        controller is not null && controller.ControllerTypeInfo.AsType() != typeof(AuthController))
     {
         var manager = context.RequestServices.GetRequiredService<Microsoft.AspNetCore.Identity.UserManager<LectureFlow.Api.Models.ApplicationUser>>();
         var user = await manager.GetUserAsync(context.User);
