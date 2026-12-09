@@ -16,7 +16,8 @@ public static class IdentityConfiguration
             options.Password.RequiredLength = 12;
             options.Lockout.MaxFailedAccessAttempts = 5;
             options.Lockout.DefaultLockoutTimeSpan = TimeSpan.FromMinutes(15);
-        }).AddEntityFrameworkStores<LectureFlowDbContext>();
+        }).AddEntityFrameworkStores<LectureFlowDbContext>()
+          .AddDefaultTokenProviders();
 
         services.ConfigureApplicationCookie(options =>
         {

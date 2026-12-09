@@ -25,7 +25,10 @@ static bool IsLivenessRequest(HttpContext context) =>
     HttpMethods.IsGet(context.Request.Method) && context.Request.Path == "/health/live";
 
 var bootstrap = args.Contains("--bootstrap-admin");
-var builder = WebApplication.CreateBuilder(args.Where(arg => arg != "--bootstrap-admin").ToArray());
+var resetAdminPassword = args.Contains("--reset-admin-password");
+if (bootstrap && resetAdminPassword)
+    throw new InvalidOperationException("Choose one administrator CLI command.");
+var builder = WebApplication.CreateBuilder(args.Where(arg => arg is not "--bootstrap-admin" and not "--reset-admin-password").ToArray());
 var renderModeValue = builder.Configuration["Hosting:RenderEdgeHttps"];
 if (!string.IsNullOrWhiteSpace(renderModeValue) && !bool.TryParse(renderModeValue, out _))
     throw new InvalidOperationException("Hosting:RenderEdgeHttps must be true or false.");
@@ -134,12 +137,29 @@ builder.Services.AddScoped<TimetableService>();
 builder.Services.AddScoped<ResourceService>();
 builder.Services.AddScoped<LectureService>();
 builder.Services.AddScoped<AdminProvisioning>();
+builder.Services.AddScoped<AdminPasswordReset>();
 
 var app = builder.Build();
 if (bootstrap)
 {
     using var scope = app.Services.CreateScope();
     await scope.ServiceProvider.GetRequiredService<AdminProvisioning>().RunAsync();
+    return;
+}
+if (resetAdminPassword)
+{
+    try
+    {
+        using var scope = app.Services.CreateScope();
+        await scope.ServiceProvider.GetRequiredService<AdminPasswordReset>().RunAsync();
+        Console.WriteLine("Administrator password reset completed.");
+    }
+    catch (Exception)
+    {
+        // This CLI command must not print credentials, tokens or connection details.
+        Console.Error.WriteLine("Administrator password reset failed. Verify the target, password policy and database access.");
+        Environment.ExitCode = 1;
+    }
     return;
 }
 

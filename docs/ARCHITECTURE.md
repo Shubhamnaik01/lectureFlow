@@ -10,9 +10,9 @@ React sends JSON over same-origin HTTP to ASP.NET Core controllers. Controllers 
 | frontend/src/components | Responsive shell, accessible dialogs, form controls and weekly timetable |
 | frontend/src/pages | Admin, Professor, Student and account pages |
 | frontend/vite.config.js | React and Tailwind builds, localhost API proxy |
-| backend/LectureFlow.Api/Program.cs | Dependency registration, configuration checks, HTTP pipeline, bootstrap command |
+| backend/LectureFlow.Api/Program.cs | Dependency registration, configuration checks, HTTP pipeline, one-time administrator CLI commands |
 | Controllers and DTOs | Routes, status codes, validated input and public response shapes |
-| Services | Identity configuration, session operations, transactional administrator provisioning |
+| Services | Identity configuration, session operations, transactional administrator provisioning and password reset |
 | Models and Data | Identity user, academic entities and relational model |
 | Migrations | Versioned PostgreSQL schema and EF's model snapshot |
 | backend/LectureFlow.Tests | Real Identity and PostgreSQL exercised through the ASP.NET Core test host |
@@ -59,6 +59,8 @@ The Vite proxy forwards `/api` locally. In deployment the frontend build is copi
 An administrator creates a professor or student through the resource controller. The resource service validates the batch when needed, starts a database transaction, asks Identity to create the user and assign its server-selected role, creates the profile and commits. A failed Identity operation or database write rolls back the transaction. New accounts carry `MustChangePassword`. The HTTP pipeline blocks their academic endpoints until Identity changes the initial password. Password changes update the security stamp and sign out the current browser.
 
 Account creation and editing DTOs apply `DottedEmailAddressAttribute`, which checks the local part and requires a dotted domain with nonempty labels. The bootstrap command uses the same rule. The React account form mirrors it for immediate feedback, while controller validation remains authoritative for direct API requests. Existing account rows are not rewritten.
+
+The separate `--reset-admin-password` process reads temporary environment variables, checks that the target already has the Admin role, and generates and consumes an Identity reset token locally. It resets the password, clears lockout state and rotates the security stamp in one database transaction. It does not add an HTTP route or create an account. An existing browser cookie fails its next security-stamp check. The operator uses a direct TLS-verified Neon connection and confirms the database target before running the command; see [deployment instructions](DEPLOYMENT.md#reset-an-existing-cloud-administrator-password).
 
 Professor subject endpoints resolve the profile from the signed-in user's Identity ID. Every update or delete filters by both subject ID and that professor ID. Administrators have a read-only professor-subject route. Renaming a subject changes the name returned by lecture and timetable joins. A subject referenced by any lecture, including a cancelled one, stays in the database.
 

@@ -124,7 +124,84 @@ try {
 }
 ```
 
-The bootstrap command refuses to create a second administrator. It uses the cloud connection only for this process. Confirm the new administrator can sign in **after** the Render proxy requirement is resolved. Never set the bootstrap variables on the long-running Render service.
+The bootstrap command refuses to create a second administrator. It uses the cloud connection only for this process. Confirm the new administrator can sign in after enabling the Render Free edge mode and configuring the runtime connection. Never set the bootstrap variables on the long-running Render service.
+
+## Reset an existing cloud administrator password
+
+Use `--reset-admin-password` only from your computer when you control the dedicated Neon deployment database. It resets an **existing Admin account**; it does not create users, change roles or activate an inactive account. The command accepts `ResetAdmin__Email` and `ResetAdmin__NewPassword` only through process configuration, generates and consumes an Identity reset token in memory, clears lockout and failed-attempt state, and rotates the security stamp so old sessions are rejected. It prints no password or token. Do not add these variables to Render, User Secrets, a file or a command line.
+
+The restricted Neon runtime role needs its existing `SELECT` and `UPDATE` grants on the Identity tables for this operation; schema-owner privileges are unnecessary. Use its **direct, non-pooled** Neon hostname. This PowerShell 7.1+ procedure builds the API, asks for passwords with masked prompts, verifies the TLS-protected database target, and restores every previous process variable even if the reset fails. Run it from the repository root. It does not execute migrations.
+
+```powershell
+dotnet build backend/LectureFlow.Api/LectureFlow.Api.csproj
+if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
+Add-Type -Path (Resolve-Path 'backend/LectureFlow.Api/bin/Debug/net10.0/Npgsql.dll')
+
+$names = @('ConnectionStrings__LectureFlow', 'ResetAdmin__Email',
+           'ResetAdmin__NewPassword', 'ASPNETCORE_ENVIRONMENT',
+           'Hosting__RenderEdgeHttps', 'Hosting__RenderSharedLoginPermitLimit')
+$previous = @{}
+foreach ($name in $names) {
+  $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+}
+try {
+  $hostName = Read-Host 'Direct Neon host (no -pooler)'
+  $databaseName = Read-Host 'Dedicated deployment database name'
+  $runtimeUser = Read-Host 'Restricted Neon runtime username'
+  $databasePassword = Read-Host 'Restricted Neon runtime password' -MaskInput
+  $adminEmail = Read-Host 'Existing administrator email'
+  $newAdminPassword = Read-Host 'New administrator password' -MaskInput
+  if ($hostName -notmatch '^[A-Za-z0-9.-]+\.neon\.tech$' -or $hostName -match '-pooler\.' -or
+      [string]::IsNullOrWhiteSpace($databaseName) -or [string]::IsNullOrWhiteSpace($runtimeUser)) {
+    throw 'Use the direct Neon host and the dedicated deployment database.'
+  }
+
+  $connection = [Npgsql.NpgsqlConnectionStringBuilder]::new()
+  $connection.Host = $hostName
+  $connection.Port = 5432
+  $connection.Database = $databaseName
+  $connection.Username = $runtimeUser
+  $connection.Password = $databasePassword
+  $connection.SslMode = [Npgsql.SslMode]::VerifyFull
+  $connection.TrustServerCertificate = $false
+  $connection.Pooling = $false
+
+  $db = [Npgsql.NpgsqlConnection]::new($connection.ConnectionString)
+  try {
+    $db.Open()
+    $query = $db.CreateCommand()
+    $query.CommandText = 'SELECT current_database(), current_user'
+    $reader = $query.ExecuteReader()
+    try {
+      if (-not $reader.Read() -or $reader.GetString(0) -cne $databaseName -or
+          $reader.GetString(1) -cne $runtimeUser) { throw 'Unexpected Neon database or role.' }
+    } finally { $reader.Dispose(); $query.Dispose() }
+  } finally { $db.Dispose() }
+  Write-Host "Verified direct Neon deployment database: $databaseName"
+  if ((Read-Host 'Type that database name to approve the password reset') -cne $databaseName) {
+    throw 'Database confirmation did not match.'
+  }
+
+  [Environment]::SetEnvironmentVariable('ConnectionStrings__LectureFlow', $connection.ConnectionString, 'Process')
+  [Environment]::SetEnvironmentVariable('ResetAdmin__Email', $adminEmail, 'Process')
+  [Environment]::SetEnvironmentVariable('ResetAdmin__NewPassword', $newAdminPassword, 'Process')
+  [Environment]::SetEnvironmentVariable('ASPNETCORE_ENVIRONMENT', 'Production', 'Process')
+  [Environment]::SetEnvironmentVariable('Hosting__RenderEdgeHttps', 'false', 'Process')
+  [Environment]::SetEnvironmentVariable('Hosting__RenderSharedLoginPermitLimit', $null, 'Process')
+  dotnet run --project backend/LectureFlow.Api --no-build --no-launch-profile -- --reset-admin-password
+  if ($LASTEXITCODE -ne 0) { throw 'Administrator password reset failed; check the target and policy.' }
+} finally {
+  foreach ($name in $names) {
+    [Environment]::SetEnvironmentVariable($name, $previous[$name], 'Process')
+  }
+  if ($connection) { $connection.Password = '' }
+  Remove-Variable databasePassword,newAdminPassword,connection,db,query,reader,previous -ErrorAction SilentlyContinue
+}
+```
+
+After a successful run, sign in through Render with the new password. A running Render service must have its actual restricted runtime connection string instead of the intentional placeholder for sign-in to work. The previous password and existing cookies should no longer work. The temporary environment values are visible to processes with access to your user session while the command runs; use a private terminal and close it after completion. Never paste the values into chat or commit them.
+
+Local verification of the command used only isolated PostgreSQL test clusters: the three focused reset tests and the complete 58-test backend suite passed. The tests exercised CLI success, non-Admin and missing-account rejection, password-policy rejection, lockout clearing, and old-session invalidation. The PowerShell example was syntax-checked but was **not executed against Neon**.
 
 ## Render Web Service settings
 

@@ -106,6 +106,8 @@ Round 4A verification: backend build and Release publish succeeded; the full iso
 
 For the Render Free and Neon Free portfolio deployment, follow [the deployment guide](docs/DEPLOYMENT.md). It covers the Docker build, Neon roles and migrations, and the opt-in Render Free HTTPS edge setting. The instructions below describe the general manual publish path.
 
+For a forgotten cloud administrator password, use the one-time [administrator reset CLI procedure](docs/DEPLOYMENT.md#reset-an-existing-cloud-administrator-password). It uses a verified Neon target and masked, temporary process configuration; it does not create a public reset endpoint.
+
 Build the frontend, then copy its dist contents into the API's wwwroot **before publishing**. From the repository root after the frontend build:
 
 ```powershell
