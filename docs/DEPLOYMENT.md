@@ -8,11 +8,14 @@ Browser HTTPS → Render edge → one Docker web service running ASP.NET Core �
 
 ## Build and local container check
 
+The 10 December 2026 dependency patch was verified with Release build/publish, all 67 backend tests, all 4 frontend tests, an EF pending-model check and clean NuGet/npm audits. The public Microsoft container registry's Linux amd64 configuration for `aspnet:10.0.16` advertises both .NET and ASP.NET Core 10.0.16. The Docker CLI was unavailable on that machine (`docker` was not recognized), so the image build and installed-runtime execution below remain required before deployment. The browser automation helper also failed to start; manually check the professor and student Delete confirmation dialogs and the professor lecture-history 409 message against a safe test environment.
+
 From the repository root:
 
 ```powershell
-docker build --tag lectureflow:local .
+docker build --pull --tag lectureflow:local .
 docker image inspect lectureflow:local --format '{{.Config.User}} {{.Config.ExposedPorts}}'
+docker run --rm --entrypoint dotnet lectureflow:local --list-runtimes
 docker run --rm --publish 10000:10000 --env ConnectionStrings__LectureFlow lectureflow:local
 ```
 
@@ -20,7 +23,7 @@ For the final command, first set `ConnectionStrings__LectureFlow` in that termin
 
 For an isolated local smoke test of Render mode, bind Docker's **host** port only to `127.0.0.1` and add `--env Hosting__RenderEdgeHttps=true --env RENDER=true --env RENDER_SERVICE_TYPE=web` to `docker run`. These Render markers are test inputs locally; they do not provide network isolation. Never publish this scheme-setting mode on a directly reachable HTTP port outside Render's documented Free web-service topology.
 
-The image has Node and the .NET SDK only in build stages. The final stage is the ASP.NET Core 10 runtime, runs as the image's non-root `app` UID and contains no credentials. `.dockerignore` excludes Git, local build output, `node_modules`, certificates and local secret files. Inspect the final image before publishing it if your workflow adds other generated files.
+The image has Node and the .NET SDK only in build stages. The final stage is pinned to the patched ASP.NET Core **10.0.16** runtime, and the Dockerfile fails the build if that runtime is absent. Confirm the displayed `Microsoft.AspNetCore.App 10.0.16` line with the command above before deployment. The final stage runs as the image's non-root `app` UID and contains no credentials. `.dockerignore` excludes Git, local build output, `node_modules`, certificates and local secret files. Inspect the final image before publishing it if your workflow adds other generated files.
 
 ## Neon database and roles
 

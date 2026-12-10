@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { api, post, setUnauthorizedHandler } from './api.js'
+import { api, post, remove, setUnauthorizedHandler } from './api.js'
 
 test('API client handles cookies, CSRF, conflicts and session status', async () => {
   const previous = globalThis.fetch
@@ -35,5 +35,31 @@ test('API client handles cookies, CSRF, conflicts and session status', async () 
   } finally {
     globalThis.fetch = previous
     setUnauthorizedHandler(() => {})
+  }
+})
+
+test('account deletion sends CSRF, handles 204 and preserves dependency conflicts', async () => {
+  const previous = globalThis.fetch
+  try {
+    const calls = []
+    globalThis.fetch = async (url, options) => {
+      calls.push({ url, options })
+      if (url === '/api/auth/csrf') return Response.json({ requestToken: 'delete-token' })
+      return new Response(null, { status: 204 })
+    }
+    assert.equal(await remove('admin/professors/42'), undefined)
+    assert.equal(calls[1].url, '/api/admin/professors/42')
+    assert.equal(calls[1].options.method, 'DELETE')
+    assert.equal(calls[1].options.credentials, 'same-origin')
+    assert.equal(calls[1].options.headers['X-CSRF-TOKEN'], 'delete-token')
+    assert.equal(calls[1].options.body, undefined)
+
+    globalThis.fetch = async url => url === '/api/auth/csrf'
+      ? Response.json({ requestToken: 'delete-token' })
+      : new Response('This professor has lecture history. Keep the account inactive instead of deleting it.', { status: 409 })
+    await assert.rejects(remove('admin/professors/42'), error => error.status === 409 &&
+      error.message.includes('lecture history'))
+  } finally {
+    globalThis.fetch = previous
   }
 })

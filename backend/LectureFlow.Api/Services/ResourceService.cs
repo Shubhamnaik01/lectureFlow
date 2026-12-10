@@ -114,11 +114,15 @@ public class ResourceService(LectureFlowDbContext db, UserManager<ApplicationUse
 
     public async Task<string?> UpdateAccount(int id, string role, AccountUpdate input)
     {
+        await using var tx = await db.Database.BeginTransactionAsync();
+        await LockProfile(id, role);
         var userId = role == Roles.Professor
             ? await db.Professors.Where(p => p.Id == id).Select(p => (Guid?)p.UserId).SingleOrDefaultAsync()
             : await db.Students.Where(s => s.Id == id).Select(s => (Guid?)s.UserId).SingleOrDefaultAsync();
         if (userId is null) return "Missing";
-        var user = (await users.FindByIdAsync(userId.Value.ToString()))!;
+        await LockUser(userId.Value);
+        var user = await users.FindByIdAsync(userId.Value.ToString());
+        if (user is null) return "Missing";
         var email = input.Email.Trim();
         var existing = await users.FindByEmailAsync(email);
         if (existing is not null && existing.Id != user.Id) return "Email already exists.";
@@ -128,27 +132,26 @@ public class ResourceService(LectureFlowDbContext db, UserManager<ApplicationUse
         IdentityResult result;
         try { result = await users.UpdateAsync(user); }
         catch (DbUpdateException error) when (Duplicate(error)) { return "Email already exists."; }
-        return result.Succeeded ? null : string.Join(" ", result.Errors.Select(e => e.Description));
+        if (!result.Succeeded) return string.Join(" ", result.Errors.Select(e => e.Description));
+        await tx.CommitAsync();
+        return null;
     }
 
     public async Task<bool?> SetAccountStatus(int id, string role, bool active)
     {
         await using var tx = await db.Database.BeginTransactionAsync();
-        // Student status and transfer both lock the profile first, so BatchId cannot change
-        // between the active-batch check and the Identity update.
-        if (role == Roles.Student)
-            await db.Database.ExecuteSqlInterpolatedAsync($@"SELECT 1 FROM ""Students"" WHERE ""Id"" = {id} FOR UPDATE");
+        // Profile, then Identity user, is the common order for update, status and deletion.
+        await LockProfile(id, role);
         var userId = role == Roles.Professor
             ? await db.Professors.Where(p => p.Id == id).Select(p => (Guid?)p.UserId).SingleOrDefaultAsync()
             : await db.Students.Where(s => s.Id == id).Select(s => (Guid?)s.UserId).SingleOrDefaultAsync();
         if (userId is null) return null;
-        if (role == Roles.Professor)
-        {
-            await db.Database.ExecuteSqlInterpolatedAsync($@"SELECT 1 FROM ""Professors"" WHERE ""Id"" = {id} FOR UPDATE");
-            if (!active && await db.Lectures.AnyAsync(l => l.ProfessorId == id && l.Status == LectureStatus.Scheduled))
-                return false;
-        }
-        var user = (await users.FindByIdAsync(userId.Value.ToString()))!;
+        await LockUser(userId.Value);
+        if (role == Roles.Professor && !active &&
+            await db.Lectures.AnyAsync(l => l.ProfessorId == id && l.Status == LectureStatus.Scheduled))
+            return false;
+        var user = await users.FindByIdAsync(userId.Value.ToString());
+        if (user is null) return null;
         if (active && role == Roles.Student)
         {
             var batchId = await db.Students.Where(s => s.Id == id).Select(s => s.BatchId).SingleAsync();
@@ -174,5 +177,59 @@ public class ResourceService(LectureFlowDbContext db, UserManager<ApplicationUse
         await db.SaveChangesAsync();
         await tx.CommitAsync();
         return null;
+    }
+
+    // The same profile lock is used by scheduling, account writes and deletion. The
+    // restrictive foreign keys remain the final protection against late references.
+    private Task LockProfile(int id, string role) => role == Roles.Professor
+        ? db.Database.ExecuteSqlInterpolatedAsync($@"SELECT 1 FROM ""Professors"" WHERE ""Id"" = {id} FOR UPDATE")
+        : db.Database.ExecuteSqlInterpolatedAsync($@"SELECT 1 FROM ""Students"" WHERE ""Id"" = {id} FOR UPDATE");
+
+    private Task LockUser(Guid id) => db.Database.ExecuteSqlInterpolatedAsync(
+        $@"SELECT 1 FROM ""AspNetUsers"" WHERE ""Id"" = {id} FOR UPDATE");
+
+    public async Task<string?> DeleteAccount(int id, string role)
+    {
+        await using var tx = await db.Database.BeginTransactionAsync();
+        await LockProfile(id, role);
+        var professor = role == Roles.Professor ? await db.Professors.FindAsync(id) : null;
+        var student = role == Roles.Student ? await db.Students.FindAsync(id) : null;
+        var userId = professor?.UserId ?? student?.UserId;
+        if (userId is null) return "Missing";
+
+        await LockUser(userId.Value);
+        var user = await users.FindByIdAsync(userId.Value.ToString());
+        if (user is null || await users.IsInRoleAsync(user, Roles.Admin) ||
+            !await users.IsInRoleAsync(user, role))
+            return "Account role does not match the profile. Resolve the account before deletion.";
+
+        if (professor is not null && await db.Lectures.AnyAsync(l => l.ProfessorId == id))
+            return "This professor has lecture history. Keep the account inactive instead of deleting it.";
+
+        if (professor is not null)
+        {
+            db.Subjects.RemoveRange(await db.Subjects.Where(s => s.ProfessorId == id).ToListAsync());
+            db.Professors.Remove(professor);
+        }
+        else db.Students.Remove(student!);
+
+        try
+        {
+            await db.SaveChangesAsync();
+            var result = await users.DeleteAsync(user);
+            if (!result.Succeeded)
+                return "Account changed during deletion. Refresh and try again.";
+            await tx.CommitAsync();
+            return null;
+        }
+        catch (DbUpdateException error) when (error.InnerException is PostgresException
+            { SqlState: PostgresErrorCodes.ForeignKeyViolation } || error is DbUpdateConcurrencyException)
+        {
+            return "Account has dependent records or changed during deletion. Refresh and resolve dependencies first.";
+        }
+        catch (PostgresException error) when (error.SqlState == PostgresErrorCodes.ForeignKeyViolation)
+        {
+            return "Account has dependent records. Refresh and resolve dependencies first.";
+        }
     }
 }

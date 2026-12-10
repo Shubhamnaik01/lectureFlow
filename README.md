@@ -98,7 +98,9 @@ npm.cmd test
 npm.cmd audit
 ```
 
-The frontend tests cover the API client and email format helper. Audit results describe the advisories available to the tools when they run; they are not a security guarantee.
+The frontend tests cover the API client, account deletion requests and email format helper. Audit results describe the advisories available to the tools when they run; they are not a security guarantee.
+
+Dependency patch verification (10 December 2026): Identity and its resolved EF Core libraries use 10.0.16; Npgsql remains at 10.0.4. The backend Release build and publish, 67/67 isolated PostgreSQL tests, 4/4 frontend tests and frontend production build passed. EF found no pending model changes. NuGet and npm audits reported no known vulnerable packages. The Dockerfile now pins and checks ASP.NET Core runtime 10.0.16, and the public Microsoft registry's Linux amd64 image configuration advertises that version. The Docker CLI was unavailable here, so a local image build and runtime execution could not be completed. Browser automation also failed to start; manually review the new Delete confirmation and 409 message before deployment. See [deployment instructions](docs/DEPLOYMENT.md#build-and-local-container-check).
 
 Round 4A verification: backend build and Release publish succeeded; the full isolated PostgreSQL suite passed 50/50 with no skipped tests; the frontend suite passed 3/3 and its production build succeeded. EF reported no pending model changes, and the read-only migration list showed `InitialFoundation` and `Round2Core` applied. NuGet and npm reported no known vulnerable packages from their configured advisory sources. A loopback production smoke test confirmed static assets, React deep links, API 404/401 responses, HSTS, CSP, API `no-store`, a Secure anti-forgery cookie and rejection of plain HTTP. Browser visual automation was unavailable because its tool connection closed, so the rendered appearance was not rechecked in this round.
 
@@ -156,11 +158,13 @@ New professor and student addresses, edits to those addresses, and administrator
 | Admin | GET/POST `/api/admin/professors` | List or create with `name`, `email`, `password`. Response contains ID, name, email and active status. |
 | Admin | GET/PUT `/api/admin/professors/{id}` | Read or update `name` and `email`. |
 | Admin | PATCH `/api/admin/professors/{id}/status` | Activate or deactivate. Scheduled lectures prevent deactivation. |
+| Admin | DELETE `/api/admin/professors/{id}` | Permanently remove an account, profile and unused subjects. Any scheduled or cancelled lecture returns 409. |
 | Admin | GET `/api/admin/professors/{id}/subjects` | List subjects for scheduling. |
 | Admin | GET/POST `/api/admin/students` | List or create with `name`, `email`, `password`, `batchId`. |
 | Admin | GET/PUT `/api/admin/students/{id}` | Read or update `name` and `email`. |
 | Admin | PATCH `/api/admin/students/{id}/status` | Activate or deactivate. Activation requires an active assigned batch. |
 | Admin | PATCH `/api/admin/students/{id}/batch` | Transfer with `{"batchId":2}` to an active batch. |
+| Admin | DELETE `/api/admin/students/{id}` | Permanently remove the account and profile. The batch and lectures remain. |
 | Professor | GET/POST `/api/professor/subjects` | List own subjects or create `{"name":"Physics"}`. |
 | Professor | PUT/DELETE `/api/professor/subjects/{id}` | Rename or remove an unreferenced own subject. Any lecture reference prevents deletion. |
 | Admin | GET/POST `/api/admin/lectures` | List scheduled lectures or create with `professorId`, `subjectId`, `batchId`, `dayOfWeek`, `startTime`, `endTime`. |
@@ -173,6 +177,8 @@ New professor and student addresses, edits to those addresses, and administrator
 | Student | GET `/api/student/profile` | The signed-in student's batch ID, name and active status, including when no lectures exist. |
 
 For example, `/api/student/profile` returns `{"batchId":2,"batchName":"FY BSc IT – A","batchIsActive":true}` for the authenticated student. It has no client-selected student or batch ID.
+
+Professor and student detail dialogs offer a separate permanent Delete action with confirmation. DELETE requires the Admin role and a CSRF token; success returns 204, a missing profile returns 404, and a dependency or role mismatch returns 409. A professor with any lecture history must remain in the database and can instead be deactivated. A deleted user's previous cookie fails its next authenticated request, and the address can be reused for a new account.
 
 Weekdays use Sunday = 0 through Saturday = 6. Times use 24-hour institute-local values such as `09:00:00`. A successful lecture creation returns 201 and a DTO with `status: "Scheduled"`. A conflict returns 409 with `{"conflicts":[{"type":"ProfessorConflict","existingLectureId":12,"resourceName":"Dr Smith","dayOfWeek":1,"startTime":"09:00:00","endTime":"10:00:00","explanation":"Professor already has a lecture at this time."}]}`. A request can return both professor and batch conflicts.
 

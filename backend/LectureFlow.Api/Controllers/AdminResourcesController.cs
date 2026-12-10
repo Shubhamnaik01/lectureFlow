@@ -65,7 +65,9 @@ public class AdminResourcesController(ResourceService resources) : ControllerBas
     {
         if (Invalid(input.Name)) return BadRequest("Name is required.");
         var error = await resources.UpdateAccount(id, Roles.Professor, input);
-        return error == "Missing" ? NotFound() : error is not null ? Conflict(error) : Ok(await resources.Professor(id));
+        if (error == "Missing") return NotFound();
+        if (error is not null) return Conflict(error);
+        return await resources.Professor(id) is { } item ? Ok(item) : NotFound();
     }
     [HttpPatch("professors/{id:int}/status")]
     public async Task<IActionResult> ProfessorStatus(int id, StatusInput input) =>
@@ -76,6 +78,12 @@ public class AdminResourcesController(ResourceService resources) : ControllerBas
     [HttpGet("professors/{id:int}/subjects")]
     public async Task<IActionResult> ProfessorSubjects(int id) =>
         await resources.Professor(id) is null ? NotFound() : Ok(await resources.ProfessorSubjects(id));
+    [HttpDelete("professors/{id:int}")]
+    public async Task<IActionResult> DeleteProfessor(int id) =>
+        await resources.DeleteAccount(id, Roles.Professor) switch
+        {
+            null => NoContent(), "Missing" => NotFound(), var error => Conflict(error)
+        };
 
     [HttpGet("students")]
     public async Task<IActionResult> Students() => Ok(await resources.Students());
@@ -95,7 +103,9 @@ public class AdminResourcesController(ResourceService resources) : ControllerBas
     {
         if (Invalid(input.Name)) return BadRequest("Name is required.");
         var error = await resources.UpdateAccount(id, Roles.Student, input);
-        return error == "Missing" ? NotFound() : error is not null ? Conflict(error) : Ok(await resources.Student(id));
+        if (error == "Missing") return NotFound();
+        if (error is not null) return Conflict(error);
+        return await resources.Student(id) is { } item ? Ok(item) : NotFound();
     }
     [HttpPatch("students/{id:int}/status")]
     public async Task<IActionResult> StudentStatus(int id, StatusInput input) =>
@@ -107,6 +117,14 @@ public class AdminResourcesController(ResourceService resources) : ControllerBas
     public async Task<IActionResult> Transfer(int id, BatchAssignment input)
     {
         var error = await resources.Transfer(id, input.BatchId);
-        return error == "Missing" ? NotFound() : error is not null ? BadRequest(error) : Ok(await resources.Student(id));
+        if (error == "Missing") return NotFound();
+        if (error is not null) return BadRequest(error);
+        return await resources.Student(id) is { } item ? Ok(item) : NotFound();
     }
+    [HttpDelete("students/{id:int}")]
+    public async Task<IActionResult> DeleteStudent(int id) =>
+        await resources.DeleteAccount(id, Roles.Student) switch
+        {
+            null => NoContent(), "Missing" => NotFound(), var error => Conflict(error)
+        };
 }

@@ -13,8 +13,9 @@ COPY backend/LectureFlow.Api/ backend/LectureFlow.Api/
 COPY --from=frontend-build /src/frontend/dist/ backend/LectureFlow.Api/wwwroot/
 RUN dotnet publish backend/LectureFlow.Api/LectureFlow.Api.csproj --configuration Release --output /app/publish --no-restore
 
-FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS runtime
+FROM mcr.microsoft.com/dotnet/aspnet:10.0.16 AS runtime
 WORKDIR /app
+RUN dotnet --list-runtimes | grep -F 'Microsoft.AspNetCore.App 10.0.16 '
 COPY --from=api-build /app/publish/ ./
 ENV ASPNETCORE_ENVIRONMENT=Production \
     PORT=10000
